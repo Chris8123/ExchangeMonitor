@@ -49,3 +49,25 @@ jobs:
         with:
           name: exoutlook
           path: target/release/exoutlook.exe
+
+  # Bei einem Versions-Tag (z. B. v1.17.2) wird aus der gebauten exe ein Release.
+  # Eigener Job: nur er bekommt Schreibrechte, und nur bei Tags. Kein Fremd-Action,
+  # sondern das auf dem Runner vorhandene gh-Werkzeug.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: exoutlook
+      - name: Release mit exe und SHA-256 anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha=$(sha256sum exoutlook.exe | cut -d' ' -f1)
+          printf 'Windows-exe mit eingebetteter GeoIP-Datenbank (DB-IP Lite, CC BY 4.0).\n\nSHA-256 `exoutlook.exe`: `%s`\n\nÄnderungen siehe Commit-Verlauf.\n' "$sha" > notes.md
+          gh release create "$TAG" exoutlook.exe --repo "$GITHUB_REPOSITORY" --title "Exchange-Monitor $TAG" --notes-file notes.md
