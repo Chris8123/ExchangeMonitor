@@ -5,6 +5,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # Release auf github.com veröffentlicht -> exe bauen und daran anhängen
+  release:
+    types: [published]
   schedule:
     # monatlich neu bauen, damit die eingebettete GeoIP-Datenbank aktuell bleibt
     - cron: "23 5 3 * *"
@@ -50,11 +53,11 @@ jobs:
           name: exoutlook
           path: target/release/exoutlook.exe
 
-  # Bei einem Versions-Tag (z. B. v1.17.2) wird aus der gebauten exe ein Release.
-  # Eigener Job: nur er bekommt Schreibrechte, und nur bei Tags. Kein Fremd-Action,
-  # sondern das auf dem Runner vorhandene gh-Werkzeug.
+  # Wird auf github.com ein Release veröffentlicht, hängt dieser Job die gebaute exe an
+  # und ergänzt die SHA-256. Eigener Job: nur er bekommt Schreibrechte, und nur bei Releases.
+  # Kein Fremd-Action, sondern das auf dem Runner vorhandene gh-Werkzeug.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release'
     needs: windows
     runs-on: ubuntu-latest
     permissions:
@@ -66,8 +69,11 @@ jobs:
       - name: Release mit exe und SHA-256 anlegen
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           sha=$(sha256sum exoutlook.exe | cut -d' ' -f1)
-          printf 'Windows-exe mit eingebetteter GeoIP-Datenbank (DB-IP Lite, CC BY 4.0).\n\nSHA-256 `exoutlook.exe`: `%s`\n\nÄnderungen siehe Commit-Verlauf.\n' "$sha" > notes.md
-          gh release create "$TAG" exoutlook.exe --repo "$GITHUB_REPOSITORY" --title "Exchange-Monitor $TAG" --notes-file notes.md
+          gh release upload "$TAG" exoutlook.exe --clobber --repo "$GITHUB_REPOSITORY"
+          # vorhandenen Text behalten, Prüfsumme anhängen
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body > notes.md
+          printf '\n\n---\nWindows-exe mit eingebetteter GeoIP-Datenbank (DB-IP Lite, CC BY 4.0).\nSHA-256 `exoutlook.exe`: `%s`\n' "$sha" >> notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

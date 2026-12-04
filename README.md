@@ -132,6 +132,11 @@ Die exe liegt danach in `target\release\exoutlook.exe`. Der GitHub-Workflow
 (`.github/workflows/build.yml`) baut sie bei jedem Push automatisch, führt alle Tests aus,
 prüft die Abhängigkeiten mit `cargo audit` und stellt die exe als Download bereit.
 
+### Neue Version veröffentlichen
+
+1. Auf GitHub unter **Releases → Draft a new release** einen neuen Tag anlegen (z. B. `v1.17.3`, passend zur Version in `Cargo.toml`) und **Publish release** klicken.
+2. Der Workflow baut die exe (mit aktueller GeoIP-Datenbank, Tests und `cargo audit`) und hängt sie nach einigen Minuten an das Release an – samt SHA-256 im Text.
+
 ## Lizenz
 
 [MIT](LICENSE) · Erstellt von Christian Strunk
