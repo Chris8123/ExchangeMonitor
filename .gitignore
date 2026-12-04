@@ -1,0 +1,7 @@
+/target
+# Laufzeitdateien neben der exe
+dbip-country-lite.mmdb
+*.mmdb.tmp
+erlaubte-laender.txt
+*.txt.tmp
+/geoip/

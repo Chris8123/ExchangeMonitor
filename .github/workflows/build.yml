@@ -1,0 +1,51 @@
+# Baut die Windows-exe, führt alle Tests aus und prüft die Abhängigkeiten (cargo audit).
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # monatlich neu bauen, damit die eingebettete GeoIP-Datenbank aktuell bleibt
+    - cron: "23 5 3 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust aktualisieren
+        run: rustup update stable
+      - name: GeoIP-Datenbank (DB-IP Lite, CC BY 4.0) zum Einbetten laden
+        # schlägt der Download fehl, wird ohne eingebettete Datenbank gebaut
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force geoip | Out-Null
+          $ok = $false
+          foreach ($m in @((Get-Date), (Get-Date).AddMonths(-1))) {
+            $url = "https://download.db-ip.com/free/dbip-country-lite-{0:yyyy-MM}.mmdb.gz" -f $m
+            try { Invoke-WebRequest $url -OutFile geoip/db.mmdb.gz -ErrorAction Stop; $ok = $true; break }
+            catch { Write-Host "nicht verfügbar: $url" }
+          }
+          if (-not $ok) { throw "GeoIP-Datenbank nicht ladbar" }
+          $in  = [IO.File]::OpenRead("geoip/db.mmdb.gz")
+          $gz  = [IO.Compression.GZipStream]::new($in, [IO.Compression.CompressionMode]::Decompress)
+          $out = [IO.File]::Create("geoip/dbip-country-lite.mmdb")
+          $gz.CopyTo($out); $out.Close(); $gz.Close(); $in.Close()
+          Remove-Item geoip/db.mmdb.gz
+      - name: Tests
+        run: cargo test --locked
+      - name: Release-Build
+        run: cargo build --release --locked
+      - name: Abhängigkeiten auf bekannte Sicherheitslücken prüfen
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exoutlook
+          path: target/release/exoutlook.exe

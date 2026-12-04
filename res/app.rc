@@ -1,0 +1,27 @@
+#pragma code_page(65001)
+1 ICON "icon.ico"
+1 24 "app.manifest"
+1 VERSIONINFO
+FILEVERSION 1,17,2,0
+PRODUCTVERSION 1,17,2,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040704B0"
+    BEGIN
+      VALUE "LegalCopyright", "Erstellt von Christian Strunk"
+      VALUE "FileDescription", "Exchange Outlook-Monitor (Outlook, OWA, Handy)"
+      VALUE "ProductName", "Exchange Outlook-Monitor"
+      VALUE "FileVersion", "1.17.2"
+      VALUE "ProductVersion", "1.17.2"
+      VALUE "OriginalFilename", "exoutlook.exe"
+      VALUE "InternalName", "exoutlook"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0407, 1200
+  END
+END

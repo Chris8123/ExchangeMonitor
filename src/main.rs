@@ -1,0 +1,2066 @@
+//! Exchange Outlook-Monitor: zeigt live, welche Outlook-, OWA- und Handy-Clients
+//! (Benutzer + IP) am lokalen Exchange-Server aktiv sind. Liest ausschließlich die
+//! RpcClientAccess- und HttpProxy-Logs (Owa, Eas), ändert nichts am Server, öffnet keine Netzwerkports.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod directory;
+mod dns;
+#[cfg(windows)]
+mod instanz;
+mod export;
+mod geo;
+mod laender;
+mod model;
+mod parse;
+mod raster;
+mod tail;
+
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui_extras::{Column, TableBuilder};
+use model::{Alert, Conn, Failures, Model};
+use parse::{is_system_user, Kind};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tail::Tailer;
+
+// Farben wie in den anderen Programmen (sigadmin), im Apple-Stil – hell und dunkel.
+// Das Erscheinungsbild folgt der Windows-Einstellung (Apps: hell/dunkel); es gibt bewusst keinen eigenen Schalter.
+#[derive(Clone, Copy)]
+struct Farben {
+    akzent: Color32,
+    hintergrund: Color32,
+    seitenleiste: Color32,
+    /// Karten, Kacheln, Eingabefelder
+    karte: Color32,
+    linie: Color32,
+    /// Haupttext
+    text: Color32,
+    /// Sekundärtext: ≥ 4,5:1 auf allen Flächen (hell 5,1:1 auf der Seitenleiste, dunkel 6,3:1 auf Karten)
+    grau: Color32,
+    // Signalfarben für Punkte, Rahmen und große Zahlen (≥ 18 pt bzw. fett: 3:1 genügt)
+    rot: Color32,
+    gruen: Color32,
+    orange: Color32,
+    // Dieselben Farben als Text: ≥ 4,5:1 auch auf den getönten Zeilen und der Hinweis-Karte
+    rot_text: Color32,
+    gruen_text: Color32,
+    orange_text: Color32,
+    /// Zeilenhervorhebung unter dem Mauszeiger
+    hover: Color32,
+    /// Deckkraft der Zeilentönung (aktiv / kürzlich)
+    tint_aktiv: f32,
+    tint_kuerzlich: f32,
+}
+
+const HELL: Farben = Farben {
+    akzent: Color32::from_rgb(0, 122, 255),
+    hintergrund: Color32::from_rgb(245, 245, 247),
+    seitenleiste: Color32::from_rgb(236, 236, 238),
+    karte: Color32::WHITE,
+    linie: Color32::from_rgb(222, 222, 226),
+    text: Color32::from_rgb(29, 29, 31),
+    grau: Color32::from_rgb(99, 99, 102),
+    rot: Color32::from_rgb(255, 59, 48),
+    gruen: Color32::from_rgb(52, 199, 89),
+    orange: Color32::from_rgb(255, 149, 0),
+    rot_text: Color32::from_rgb(196, 23, 15),
+    gruen_text: Color32::from_rgb(27, 122, 52),
+    orange_text: Color32::from_rgb(178, 80, 0),
+    hover: Color32::from_rgba_premultiplied(0, 0, 0, 14),
+    tint_aktiv: 0.10,
+    tint_kuerzlich: 0.08,
+};
+
+/// Dunkle Variante nach den Apple-Systemfarben für Dark Mode; Kontraste nachgerechnet:
+/// Text 11,7:1, Grau 6,3:1, „aktiv“ 5,1:1, „kürzlich“ 6,6:1, Hinweise 5,7:1
+const DUNKEL: Farben = Farben {
+    akzent: Color32::from_rgb(10, 132, 255),
+    hintergrund: Color32::from_rgb(28, 28, 30),
+    seitenleiste: Color32::from_rgb(36, 36, 38),
+    karte: Color32::from_rgb(44, 44, 46),
+    linie: Color32::from_rgb(64, 64, 68),
+    text: Color32::from_rgb(235, 235, 240),
+    grau: Color32::from_rgb(174, 174, 178),
+    rot: Color32::from_rgb(255, 69, 58),
+    gruen: Color32::from_rgb(48, 209, 88),
+    orange: Color32::from_rgb(255, 159, 10),
+    rot_text: Color32::from_rgb(255, 125, 117),
+    gruen_text: Color32::from_rgb(48, 209, 88),
+    orange_text: Color32::from_rgb(255, 179, 64),
+    hover: Color32::from_rgba_premultiplied(14, 14, 14, 14),
+    tint_aktiv: 0.12,
+    tint_kuerzlich: 0.08,
+};
+
+static IST_DUNKEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Aktuelle Farben (wird zu Beginn jedes Bildes aus dem Windows-Erscheinungsbild gesetzt).
+fn f() -> &'static Farben {
+    if IST_DUNKEL.load(std::sync::atomic::Ordering::Relaxed) { &DUNKEL } else { &HELL }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Wie lange Verbindungen im Speicher bleiben.
+const RETENTION_SECS: i64 = 24 * 3600;
+/// Bis hierhin gilt eine Verbindung als "kürzlich" (gelb).
+const RECENT_SECS: i64 = 30 * 60;
+/// Erlaubte Abweichung in die Zukunft (Uhrzeitdifferenzen).
+const MAX_CLOCK_SKEW_SECS: i64 = 300;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ansicht {
+    Verbindungen,
+    Smtp,
+}
+
+#[derive(Default)]
+struct Shared {
+    model: Model,
+    /// Reiter „SMTP-Einlieferung“ (Nachrichtenverfolgung) – getrennt von den Verbindungen
+    smtp: model::SmtpModel,
+    smtp_errors: Vec<String>,
+    smtp_files: usize,
+    errors: Vec<String>,
+    files: usize,
+    no_header: usize,
+    stats: tail::Stats,
+    last_poll: i64,
+    failures: Failures,
+    alerts: Vec<Alert>,
+    geo: Option<Arc<geo::Geo>>,
+    /// Erlaubte Länder (für die Hinweise im Hintergrund-Thread)
+    allowed: std::collections::HashSet<String>,
+    /// Meldung für das GeoIP-Fenster: (Text, Fehler?, läuft noch?)
+    geo_popup: Option<(String, bool, bool)>,
+    /// Postfachverzeichnis aus dem AD (Name/Typ/Besitzer je Postfach-GUID)
+    directory: Option<Arc<directory::Directory>>,
+    /// Status des Verzeichnisses für die Seitenleiste: (kurz, ausführlich für den Tooltip)
+    dir_status: (String, String),
+}
+
+const HEADERS: [&str; 13] = [
+    "Status", "Typ", "Benutzer", "IP-Adresse", "Rechner", "Land", "Zuletzt aktiv", "Uhrzeit", "Client", "Modus", "Protokoll", "Anfragen",
+    "Postfächer",
+];
+/// Startbreite je Spalte (Index wie HEADERS).
+fn col_spec(i: usize) -> Column {
+    match i {
+        0 => Column::exact(88.0),
+        1 => Column::exact(66.0),
+        2 => Column::initial(130.0).at_least(80.0),
+        3 => Column::initial(115.0).at_least(80.0),
+        4 => Column::initial(115.0).at_least(60.0),
+        5 => Column::initial(52.0).at_least(40.0),
+        6 => Column::initial(100.0),
+        7 => Column::initial(118.0),
+        8 => Column::initial(190.0).at_least(100.0),
+        9 => Column::initial(66.0),
+        10 => Column::initial(76.0),
+        11 => Column::initial(70.0),
+        _ => Column::initial(200.0).at_least(80.0),
+    }
+}
+
+/// Ausgeblendete Spalten je Benutzer: %APPDATA%\Exchange-Monitor\spalten.txt (ein Spaltenname je Zeile).
+fn spalten_pfad() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Exchange-Monitor").join("spalten.txt"))
+}
+
+fn spalten_laden() -> [bool; HEADERS.len()] {
+    let mut hidden = [false; HEADERS.len()];
+    let Some(p) = spalten_pfad() else { return hidden };
+    let ok = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file() && m.len() <= 4096);
+    if let Some(text) = ok.then(|| std::fs::read_to_string(&p).ok()).flatten() {
+        for l in text.lines() {
+            if let Some(i) = HEADERS.iter().position(|h| *h == l.trim()) {
+                hidden[i] = true;
+            }
+        }
+    }
+    // Mindestens eine Spalte muss sichtbar bleiben
+    if hidden.iter().all(|h| *h) {
+        hidden = [false; HEADERS.len()];
+    }
+    hidden
+}
+
+fn spalten_speichern(hidden: &[bool; HEADERS.len()]) {
+    let Some(p) = spalten_pfad() else { return };
+    let text: String = HEADERS.iter().zip(hidden).filter(|(_, h)| **h).map(|(n, _)| format!("{n}\r\n")).collect();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("txt.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if export::write_new(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Kontextmenü der Spaltenköpfe: Spalten ein- und ausblenden. Liefert true bei Änderung.
+fn spalten_menu(ui: &mut egui::Ui, hidden: &mut [bool; HEADERS.len()]) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new("Spalten anzeigen").small().strong().color(f().grau));
+    for (i, name) in HEADERS.iter().enumerate() {
+        let mut an = !hidden[i];
+        let letzte = an && hidden.iter().filter(|h| !**h).count() == 1;
+        if ui.add_enabled(!letzte, egui::Checkbox::new(&mut an, *name)).changed() {
+            hidden[i] = !an;
+            changed = true;
+        }
+    }
+    ui.separator();
+    if ui.button("Alle Spalten anzeigen").clicked() {
+        *hidden = [false; HEADERS.len()];
+        changed = true;
+        ui.close();
+    }
+    changed
+}
+
+/// Spalten, die beim ersten Klick absteigend sortieren (neueste/größte zuerst).
+const DESC_FIRST: [usize; 3] = [6, 7, 11];
+
+struct App {
+    shared: Arc<Mutex<Shared>>,
+    dirs: Vec<PathBuf>,
+    active_min: u32,
+    mobile_active_min: u32,
+    show_outlook: bool,
+    show_owa: bool,
+    show_mobile: bool,
+    show_ews: bool,
+    hide_system: bool,
+    show_old: bool,
+    filter: String,
+    /// Sortierspalte (Index in HEADERS) und Richtung
+    sort_col: usize,
+    sort_desc: bool,
+    dns: dns::Resolver,
+    /// Benutzer (Kurzname, klein), dessen Detailansicht offen ist
+    detail: Option<String>,
+    /// Ergebnis des letzten CSV-Exports (Text, Datei)
+    export_msg: Option<(String, Option<PathBuf>)>,
+    /// Erlaubte Länder (ISO-Codes) und Zustand des Auswahlfensters
+    allowed: std::collections::HashSet<String>,
+    laender_open: bool,
+    /// Hauptansicht oder Reiter „SMTP-Einlieferung“
+    ansicht: Ansicht,
+    smtp_filter: String,
+    /// Ordner der Nachrichtenverfolgung (MSGTRK*.LOG)
+    tracking_dir: PathBuf,
+    laender_edit: std::collections::HashSet<String>,
+    laender_suche: String,
+    laender_msg: Option<(String, bool)>,
+    /// Ausgeblendete Spalten (Index wie HEADERS)
+    hidden_cols: [bool; HEADERS.len()],
+}
+
+#[derive(PartialEq)]
+enum State {
+    Active,
+    Recent,
+    Idle,
+}
+
+/// Gestaltung wie sigadmin: Segoe UI, helles Thema, runde Ecken, Akzentblau.
+fn stil(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        let windir = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        if let Ok(b) = std::fs::read(windir.join(r"Fonts\segoeui.ttf")) {
+            fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(b).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
+        }
+        if let Ok(b) = std::fs::read(windir.join(r"Fonts\seguisb.ttf")) {
+            // Halbfett für Überschriften/Werte
+            fonts.font_data.insert("segoe-sb".into(), egui::FontData::from_owned(b).into());
+            fonts.families.insert(egui::FontFamily::Name("fett".into()), vec!["segoe-sb".into(), "segoe".into()]);
+        }
+        ctx.set_fonts(fonts);
+    }
+    // Nur im Debug-Build außerhalb von Windows: Schrift für Screenshots vorgeben (Segoe UI fehlt dort)
+    #[cfg(all(debug_assertions, not(windows)))]
+    if let Ok(p) = std::env::var("EXOUTLOOK_FONT") {
+        if let Ok(b) = std::fs::read(p) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("screenshot".into(), egui::FontData::from_owned(b).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "screenshot".into());
+            ctx.set_fonts(fonts);
+        }
+    }
+    // System = Windows-Einstellung „Standard-App-Modus“; Änderungen wirken sofort (ThemeChanged)
+    ctx.set_theme(egui::ThemePreference::System);
+    // meldet das System nichts, bleibt es hell (egui würde sonst dunkel wählen)
+    ctx.options_mut(|o| o.fallback_theme = egui::Theme::Light);
+    #[cfg(debug_assertions)]
+    match std::env::var("EXOUTLOOK_THEME").as_deref() {
+        // nur zum Testen/Screenshots ohne Windows
+        Ok("dark") => ctx.set_theme(egui::Theme::Dark),
+        Ok("light") => ctx.set_theme(egui::Theme::Light),
+        _ => {}
+    }
+    for (theme, c) in [(egui::Theme::Light, &HELL), (egui::Theme::Dark, &DUNKEL)] {
+        ctx.style_mut_of(theme, |s| {
+            s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            s.spacing.button_padding = egui::vec2(14.0, 6.0);
+            s.spacing.interact_size.y = 28.0;
+            // Bildlaufleisten mit eigenem Platz statt schwebend über dem Inhalt
+            // (sonst verdeckt die waagerechte Leiste bei wenigen Zeilen die letzte Zeile)
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+            for (t, g) in [
+                (egui::TextStyle::Body, 14.0),
+                (egui::TextStyle::Button, 14.0),
+                (egui::TextStyle::Monospace, 13.0),
+                (egui::TextStyle::Heading, 24.0),
+                (egui::TextStyle::Small, 12.0),
+            ] {
+                if let Some(f) = s.text_styles.get_mut(&t) {
+                    f.size = g;
+                }
+            }
+            let dunkel = theme == egui::Theme::Dark;
+            // Hover-/Druckflächen leicht heller (dunkel) bzw. dunkler (hell) als die Karte
+            let stufe = |n: u8| if dunkel { c.karte.lerp_to_gamma(Color32::WHITE, n as f32 / 100.0) } else { c.karte.lerp_to_gamma(Color32::BLACK, n as f32 / 100.0) };
+            let v = &mut s.visuals;
+            v.panel_fill = c.hintergrund;
+            v.window_fill = c.karte;
+            v.window_stroke = Stroke::new(1.0, c.linie);
+            v.window_corner_radius = CornerRadius::same(12);
+            v.extreme_bg_color = c.karte;
+            v.faint_bg_color = if dunkel { stufe(3) } else { Color32::from_rgb(249, 249, 251) };
+            v.code_bg_color = stufe(6);
+            v.selection.bg_fill = c.akzent.gamma_multiply(if dunkel { 0.45 } else { 0.25 });
+            v.selection.stroke = Stroke::new(1.0, c.akzent);
+            v.hyperlink_color = c.akzent;
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
+                w.corner_radius = CornerRadius::same(8);
+                w.fg_stroke.color = c.text;
+            }
+            v.widgets.noninteractive.bg_fill = c.karte;
+            v.widgets.noninteractive.weak_bg_fill = c.karte;
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c.linie);
+            // Kästchen und Schieberegler-Schiene: auf Seitenleiste und Karte deutlich sichtbar
+            v.widgets.inactive.bg_fill = if dunkel { stufe(14) } else { Color32::from_rgb(214, 214, 219) };
+            v.widgets.inactive.weak_bg_fill = c.karte;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, c.linie);
+            v.widgets.hovered.bg_fill = stufe(12);
+            v.widgets.hovered.weak_bg_fill = stufe(5);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, stufe(22));
+            v.widgets.active.bg_fill = stufe(16);
+            v.widgets.active.weak_bg_fill = stufe(10);
+            v.widgets.open.weak_bg_fill = stufe(5);
+        });
+    }
+}
+
+/// Weiße Karte mit runden Ecken (wie sigadmin).
+fn karte<R>(ui: &mut egui::Ui, margin: i8, inhalt: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    Frame::new()
+        .fill(f().karte)
+        .stroke(Stroke::new(1.0, f().linie))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            inhalt(ui)
+        })
+        .inner
+}
+
+/// Kachel mit großer Zahl und Beschriftung.
+/// `filter`: None = nicht klickbar, Some(gewählt) = klickbar, gewählt = blauer Rahmen.
+/// Liefert true, wenn die Kachel angeklickt wurde.
+fn kachel(ui: &mut egui::Ui, breite: f32, wert: usize, text: &str, farbe: Color32, filter: Option<bool>, tipp: &str) -> bool {
+    let gewaehlt = filter == Some(true);
+    let rect = ui
+        .allocate_ui(egui::vec2(breite, 64.0), |ui| {
+            Frame::new()
+                .fill(f().karte)
+                .stroke(if gewaehlt { Stroke::new(2.0, f().akzent) } else { Stroke::new(1.0, f().linie) })
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        dot(ui, farbe, wert > 0);
+                        ui.label(RichText::new(wert.to_string()).size(24.0).strong().color(if wert > 0 { farbe } else { f().grau }));
+                    });
+                    ui.label(RichText::new(text).color(f().grau).small());
+                })
+                .response
+                .rect
+        })
+        .inner;
+    if filter.is_none() {
+        return false;
+    }
+    ui.interact(rect, ui.make_persistent_id(("kachel", text)), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tipp)
+        .clicked()
+}
+
+/// Abschnittsüberschrift in der Seitenleiste.
+fn abschnitt(ui: &mut egui::Ui, t: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(t).small().strong().color(f().grau));
+}
+
+/// Kennzahl in der Detailansicht: große Zahl, kurze Beschriftung darunter.
+fn kennzahl(ui: &mut egui::Ui, wert: usize, text: &str, farbe: Color32) {
+    Frame::new()
+        .fill(f().hintergrund)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(wert.to_string()).size(22.0).color(farbe));
+            ui.label(RichText::new(text).small().color(f().grau));
+        });
+}
+
+/// Zeile mit Text rechts (z. B. Zeit): der rechte Text wird zuerst gesetzt, der linke Inhalt
+/// bekommt nur den Rest und wird gekürzt – so überschneidet sich nichts.
+fn titelzeile(ui: &mut egui::Ui, rechts: RichText, links: impl FnOnce(&mut egui::Ui)) {
+    let h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(rechts);
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), links);
+    });
+}
+
+/// Gruppierte Liste (wie macOS): eine Fläche, Einträge durch feine Linien getrennt.
+fn liste(ui: &mut egui::Ui, n: usize, mut eintrag: impl FnMut(&mut egui::Ui, usize)) {
+    Frame::new()
+        .fill(f().hintergrund)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for i in 0..n {
+                if i > 0 {
+                    let r = ui.available_rect_before_wrap();
+                    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, f().linie));
+                }
+                ui.add_space(8.0);
+                // Titel- und Detailzeile eines Eintrags eng zusammen
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    eintrag(ui, i);
+                });
+                ui.add_space(8.0);
+            }
+        });
+}
+
+/// Hauptknopf in Akzentfarbe (wie sigadmin).
+fn knopf(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add_sized(
+        [ui.available_width(), 32.0],
+        egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(f().akzent).stroke(Stroke::NONE),
+    )
+    .clicked()
+}
+
+/// Farbiger Statuspunkt (gezeichnet, unabhängig von Schriftarten).
+fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    if filled {
+        ui.painter().circle_filled(rect.center(), 5.0, color);
+    } else {
+        ui.painter().circle_stroke(rect.center(), 4.5, egui::Stroke::new(1.5, color));
+    }
+}
+
+fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn ago(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        // Sekunden würden ständig weiterzählen und irritieren
+        0..=59 => "vor < 1 min".to_string(),
+        60..=3599 => format!("vor {} min", s / 60),
+        _ => format!("vor {} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
+fn local_time(ts: i64) -> String {
+    let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(ts) else {
+        return String::new();
+    };
+    // Lokale Zeitzone inkl. Sommerzeit; falls nicht ermittelbar: UTC
+    let off = time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC);
+    utc.to_offset(off)
+        .format(time::macros::format_description!("[day].[month]. [hour]:[minute]:[second]"))
+        .unwrap_or_default()
+}
+
+impl App {
+    fn new(dirs: Vec<PathBuf>, tracking_dir: PathBuf, ctx: egui::Context) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let allowed = geo::load_allowed_any();
+        shared.lock().unwrap_or_else(|p| p.into_inner()).allowed = allowed.clone();
+        // GeoIP-Datenbank prüfen und bei Bedarf herunterladen (eigener Thread, GUI bleibt bedienbar)
+        let sh = shared.clone();
+        let c2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = geo::ensure(now(), |reason| {
+                sh.lock().unwrap_or_else(|p| p.into_inner()).geo_popup = Some((format!("{reason}\n\nNeue Datenbank wird von DB-IP.com heruntergeladen …"), false, true));
+                c2.request_repaint();
+            });
+            let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
+            s.geo = out.geo.map(Arc::new);
+            if let Some(m) = out.message {
+                s.geo_popup = Some((m, out.error, false));
+            }
+            c2.request_repaint();
+        });
+        // Postfachverzeichnis aus dem AD laden und stündlich erneuern (nur lesen, nur im Speicher)
+        shared.lock().unwrap_or_else(|p| p.into_inner()).dir_status =
+            ("AD: wird geladen …".into(), "Postfachnamen werden aus dem Active Directory geladen …".into());
+        let sh = shared.clone();
+        let c3 = ctx.clone();
+        std::thread::spawn(move || loop {
+            let t0 = now();
+            let (dir, status) = match directory::load() {
+                Ok(d) => {
+                    let n = d.by_guid.len();
+                    let kurz = format!("AD: {} Postfächer · {}", tausend(n as u64), local_time(t0).get(7..12).unwrap_or(""));
+                    let lang = format!("Postfachnamen: {n} Einträge (inkl. Archive) aus dem Active Directory, Stand {}.\nWird stündlich erneuert.", local_time(t0));
+                    (Some(Arc::new(d)), (kurz, lang))
+                }
+                Err(e) => (None, ("AD: nicht erreichbar".to_string(), format!("Postfachnamen nicht verfügbar: {e}"))),
+            };
+            {
+                let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
+                // Bei einem Fehler das alte Verzeichnis behalten
+                if dir.is_some() || s.directory.is_none() {
+                    s.directory = dir;
+                    s.dir_status = status;
+                } else {
+                    s.dir_status = (format!("{} (alter Stand)", s.dir_status.0), format!("{}\nEs wird der Stand vom letzten Abruf gezeigt.", status.1));
+                }
+            }
+            c3.request_repaint();
+            std::thread::sleep(Duration::from_secs(directory::REFRESH_SECS));
+        });
+        let sh = shared.clone();
+        let d = dirs.clone();
+        let td = tracking_dir.clone();
+        std::thread::spawn(move || {
+            let mut tailer = Tailer::new(d, Duration::from_secs(RETENTION_SECS as u64));
+            // eigene Leseinstanz, damit Fehler dieses Ordners nur im Reiter erscheinen
+            let mut tracking = Tailer::new(vec![td], Duration::from_secs(RETENTION_SECS as u64));
+            loop {
+                let (mut events, mut fails, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+                let mut smtp = Vec::new();
+                tailer.poll(&mut events, &mut fails, &mut smtp, &mut errors);
+                let mut smtp_errors = Vec::new();
+                tracking.poll(&mut Vec::new(), &mut Vec::new(), &mut smtp, &mut smtp_errors);
+                {
+                    // Bei einer "vergifteten" Sperre (Panic im GUI-Thread) einfach weiterarbeiten
+                    let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
+                    let n = now();
+                    // Pentest-Fix: Einträge mit Zeitstempel in der Zukunft (Uhrfehler oder
+                    // manipulierte Logs) würden sonst dauerhaft als "aktiv" angezeigt.
+                    for e in events.into_iter().filter(|e| e.ts <= n + MAX_CLOCK_SKEW_SECS) {
+                        s.model.add(e);
+                    }
+                    s.model.prune(n, RETENTION_SECS);
+                    for e in smtp.into_iter().filter(|e| e.ts <= n + MAX_CLOCK_SKEW_SECS) {
+                        s.smtp.add(e);
+                    }
+                    s.smtp.prune(n, RETENTION_SECS);
+                    s.smtp_errors = smtp_errors;
+                    s.smtp_files = tracking.file_count();
+                    for f in fails.iter().filter(|f| f.ts <= n + MAX_CLOCK_SKEW_SECS) {
+                        s.failures.add(f);
+                    }
+                    s.failures.prune(n);
+                    s.model.apply_outlook_info();
+                    if let Some(g) = s.geo.clone() {
+                        s.model.fill_countries(&g);
+                    }
+                    let alerts = model::alerts(&s.model, &s.failures, n, s.geo.as_deref(), &s.allowed);
+                    s.alerts = alerts;
+                    s.errors = errors;
+                    s.files = tailer.file_count();
+                    s.no_header = tailer.files_without_header();
+                    s.stats = tailer.stats;
+                    s.last_poll = n;
+                }
+                ctx.request_repaint();
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        });
+        App {
+            shared,
+            dirs,
+            active_min: 5,
+            mobile_active_min: 30,
+            show_outlook: true,
+            show_owa: true,
+            show_mobile: true,
+            show_ews: true,
+            hide_system: true,
+            show_old: false,
+            filter: String::new(),
+            sort_col: 6,
+            sort_desc: true,
+            dns: dns::Resolver::new(),
+            detail: None,
+            export_msg: None,
+            allowed,
+            laender_open: false,
+            ansicht: Ansicht::Verbindungen,
+            smtp_filter: String::new(),
+            tracking_dir,
+            laender_edit: Default::default(),
+            laender_suche: String::new(),
+            laender_msg: None,
+            hidden_cols: spalten_laden(),
+        }
+    }
+
+    fn active_secs(&self, kind: Kind) -> i64 {
+        // Handys halten Anfragen (Ping) lange offen; im Log erscheinen sie erst am Ende
+        let min = if kind == Kind::Mobile { self.mobile_active_min } else { self.active_min };
+        i64::from(min) * 60
+    }
+
+    fn state(&self, c: &Conn, now: i64) -> State {
+        let age = now - c.last_seen;
+        let active = self.active_secs(c.kind);
+        if age <= active {
+            State::Active
+        } else if age <= RECENT_SECS.max(active * 2) {
+            State::Recent
+        } else {
+            State::Idle
+        }
+    }
+}
+
+/// Postfächer einer Verbindung mit Anzeigename, Typ und ob es das eigene ist.
+/// Ohne Verzeichnis ist unbekannt, welches das eigene ist (`eigen` = None).
+fn postfaecher<'a>(c: &'a Conn, dir: Option<&directory::Directory>) -> Vec<(&'a model::MbAccess, String, &'static str, Option<bool>)> {
+    let mut v: Vec<_> = c
+        .mailboxes
+        .iter()
+        .map(|m| match dir.and_then(|d| d.get(&m.guid)) {
+            Some(i) => (m, i.label(), i.typ_text(), Some(i.owned_by(&c.user_full))),
+            // EWS-Zielpostfach nicht im AD: Adresse zeigen (fremd, wenn das AD geladen ist)
+            None if m.guid.starts_with("smtp:") => (m, m.guid[5..].to_string(), "", dir.map(|_| false)),
+            // nicht im eigenen AD (z. B. andere Gesamtstruktur): als fremd zeigen, GUID gekürzt
+            None if dir.is_some() => (m, format!("unbekannt ({}…)", &m.guid[..8]), "", Some(false)),
+            None => (m, m.guid.clone(), "", None),
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.last_seen.cmp(&a.0.last_seen));
+    v
+}
+
+/// Text für die Spalte „Postfächer“: nur die fremden, das eigene wird nicht genannt.
+fn postfach_text(c: &Conn, dir: Option<&directory::Directory>) -> String {
+    if c.mailboxes.is_empty() {
+        return String::new();
+    }
+    let liste = postfaecher(c, dir);
+    if dir.is_none() {
+        let n = liste.len();
+        return if n == 1 { "1 Postfach".into() } else { format!("{n} Postfächer") };
+    }
+    let fremd: Vec<&str> = liste.iter().filter(|p| p.3 == Some(false)).map(|p| p.1.as_str()).collect();
+    if fremd.is_empty() { "nur eigenes".into() } else { fremd.join(", ") }
+}
+
+/// Tooltip mit allen Postfächern einer Verbindung.
+fn postfach_tipp(c: &Conn, dir: Option<&directory::Directory>, now: i64) -> String {
+    let mut t = String::from(if c.kind == Kind::Ews { "Zielpostfächer (EWS):" } else { "Geöffnete Postfächer (Outlook):" });
+    for (m, name, typ, eigen) in postfaecher(c, dir) {
+        let art = match (eigen, typ) {
+            (Some(true), _) => "eigenes".to_string(),
+            (_, "") => String::new(),
+            (_, t) => t.to_lowercase(),
+        };
+        let art = if art.is_empty() { String::new() } else { format!(" ({art})") };
+        let anfr = if m.hits == 1 { "1 Anfrage".to_string() } else { format!("{} Anfragen", m.hits) };
+        t.push_str(&format!("\n{name}{art} – {}, {anfr}", ago(now - m.last_seen)));
+    }
+    if dir.is_none() {
+        t.push_str("\n\nNamen fehlen: Active Directory nicht erreichbar (siehe Seitenleiste)");
+    }
+    t
+}
+
+/// 76266 -> "76.266"
+fn tausend(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn state_label(st: &State) -> &'static str {
+    match st {
+        State::Active => "aktiv",
+        State::Recent => "kürzlich",
+        State::Idle => "inaktiv",
+    }
+}
+
+impl App {
+    /// Rechnername (vollständig) für eine IP, falls intern und bereits aufgelöst.
+    /// Reiter „SMTP-Einlieferung“: Geräte und Programme, die per SMTP als interne Absender Mails
+    /// einliefern (Nachrichtenverfolgung, letzte 24 h). Bewusst getrennt von den Verbindungen.
+    fn smtp_view(&mut self, ui: &mut egui::Ui, now: i64, dir: Option<&directory::Directory>) {
+        let (mut rows, errors, files, geo) = {
+            let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let rows: Vec<model::SmtpSender> = s.smtp.senders.values().cloned().collect();
+            (rows, s.smtp_errors.clone(), s.smtp_files, s.geo.clone())
+        };
+        // Ohne Anmeldung nur, wenn aus dem eigenen Netz UND mit eigener Absenderdomäne
+        // (anonymer Relay für Kopierer) – sonst wäre das normale Internet-Post bzw. ein interner Spamfilter.
+        let eigene = dir.map(|d| d.domains()).unwrap_or_default();
+        let intern = |ip: &str| ip.parse::<std::net::IpAddr>().is_ok_and(|a| dns::is_internal(&a));
+        rows.retain(|r| r.authed || (intern(&r.ip) && r.sender.rsplit_once('@').is_some_and(|(_, d)| eigene.contains(d))));
+        let such = self.smtp_filter.to_lowercase();
+        if !such.is_empty() {
+            rows.retain(|r| {
+                r.ip.contains(&such) || r.sender.contains(&such) || r.connector.to_lowercase().contains(&such) || self.host(&r.ip).to_lowercase().contains(&such)
+            });
+        }
+        rows.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("SMTP-Einlieferung").strong());
+                ui.label(RichText::new("Geräte und Programme, die per SMTP als interne Absender Mails einliefern · letzte 24 h").color(f().grau));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.smtp_filter).hint_text("Suchen: IP, Absender, Rechner").desired_width(260.0).margin(Margin::symmetric(10, 6)));
+            });
+        });
+        ui.add_space(14.0);
+        karte(ui, 12, |ui| {
+            if rows.is_empty() {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    let text = if let Some(e) = errors.first() {
+                        format!("Nachrichtenverfolgung nicht lesbar:\n{e}")
+                    } else if files == 0 {
+                        format!("Keine Nachrichtenverfolgung gefunden in\n{}", self.tracking_dir.display())
+                    } else {
+                        "Keine SMTP-Einlieferungen in den letzten 24 Stunden.".to_string()
+                    };
+                    ui.label(RichText::new(text).color(f().grau));
+                });
+                ui.add_space(8.0);
+                return;
+            }
+            let fett = [false, false, false, true, false, false, false, false, false, false];
+            egui::ScrollArea::horizontal().id_salt("smtp_h").show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt("smtp_tabelle")
+                .striped(true)
+                .resizable(true)
+                .auto_shrink([false, true])
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(105.0))
+                .column(Column::initial(100.0))
+                .column(Column::initial(70.0))
+                .column(Column::initial(185.0))
+                .column(Column::initial(100.0))
+                .column(Column::initial(140.0))
+                .column(Column::initial(50.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(90.0))
+                .column(Column::remainder().at_least(80.0))
+                .header(28.0, |mut h| {
+                    for t in ["IP-Adresse", "Rechner", "Land", "Absender", "Anmeldung", "Connector", "Mails", "Empfänger", "Zuletzt", "Letzter Betreff"] {
+                        h.col(|ui| {
+                            ui.label(RichText::new(t).color(f().grau));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(28.0, rows.len(), |mut row| {
+                        let r = &rows[row.index()];
+                        let host = self.host(&r.ip);
+                        let land = match geo.as_deref().and_then(|g| g.country(&r.ip)) {
+                            Some(c) => c.name,
+                            None if intern(&r.ip) => "intern".into(),
+                            None => "extern".into(),
+                        };
+                        // Einlieferung als interner Absender von außerhalb des eigenen Netzes: hervorheben
+                        let extern_ = !intern(&r.ip);
+                        let zellen = [
+                            r.ip.clone(),
+                            if host.is_empty() { "–".into() } else { dns::short(&host).to_string() },
+                            land,
+                            r.sender.clone(),
+                            if r.authed { "mit Konto".into() } else { "ohne (Relay)".into() },
+                            r.connector.clone(),
+                            r.mails.to_string(),
+                            r.recipients.to_string(),
+                            ago(now - r.last_seen),
+                            if r.last_subject.is_empty() { "–".into() } else { r.last_subject.clone() },
+                        ];
+                        for (i, z) in zellen.into_iter().enumerate() {
+                            let (_, resp) = row.col(|ui| {
+                                let mut t = RichText::new(&z);
+                                if fett[i] {
+                                    t = t.strong();
+                                }
+                                if (i == 0 || i == 2) && extern_ {
+                                    t = t.color(f().orange_text);
+                                }
+                                ui.add(egui::Label::new(t).truncate().selectable(false));
+                            });
+                            match i {
+                                0 if extern_ => {
+                                    resp.on_hover_text("Einlieferung als interner Absender von einer IP außerhalb des eigenen Netzes");
+                                }
+                                1 if !host.is_empty() => {
+                                    resp.on_hover_text(&host);
+                                }
+                                4 => {
+                                    resp.on_hover_text(if r.authed {
+                                        "Angemeldet bzw. als interner Absender eingeliefert (Nachrichtenverfolgung: Originating)"
+                                    } else {
+                                        "Ohne Anmeldung aus dem eigenen Netz, mit eigener Absenderdomäne – typisch anonymer Relay-Connector"
+                                    });
+                                }
+                                8 => {
+                                    resp.on_hover_text(format!("erstmals {} · zuletzt {}", local_time(r.first_seen), local_time(r.last_seen)));
+                                }
+                                9 if !r.last_subject.is_empty() => {
+                                    resp.on_hover_text(&r.last_subject);
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                });
+            });
+        });
+        ui.add_space(8.0);
+        let mut info = format!("Quelle: Nachrichtenverfolgung ({files} {})", if files == 1 { "Datei" } else { "Dateien" });
+        if dir.is_none() {
+            info.push_str(" · ohne AD: Einlieferungen ohne Anmeldung (anonymer Relay) werden nicht gezeigt");
+        }
+        ui.add(egui::Label::new(RichText::new(info).size(10.5).color(f().grau)).truncate())
+            .on_hover_text(format!("{}\n\nNur Mails, die per SMTP eingeliefert wurden – Internet-Post und Mails aus Outlook erscheinen hier nicht.", self.tracking_dir.display()));
+    }
+
+    fn host(&self, ip: &str) -> String {
+        self.dns.name(ip).unwrap_or_default()
+    }
+
+    /// Exportiert die aktuell angezeigten Zeilen als CSV in den Dokumente-Ordner.
+    fn export(&mut self, rows: &[Conn], alerts: &[Alert], now: i64) {
+        let header = [
+            "Status", "Typ", "Benutzer", "Benutzer (vollständig)", "IP-Adresse", "Rechner", "Land", "Zuletzt aktiv",
+            "Erstmals gesehen", "Client", "Version", "Modus", "Protokoll", "Anfragen", "Hinweis", "Postfächer",
+        ];
+        let dir = self.shared.lock().unwrap_or_else(|p| p.into_inner()).directory.clone();
+        let data: Vec<Vec<String>> = rows
+            .iter()
+            .map(|c| {
+                let hint: Vec<&str> = alerts
+                    .iter()
+                    .filter(|a| a.user.as_deref() == Some(c.user.to_lowercase().as_str()))
+                    .map(|a| a.text.as_str())
+                    .collect();
+                vec![
+                    state_label(&self.state(c, now)).into(),
+                    c.kind.label().into(),
+                    c.user.clone(),
+                    c.user_full.clone(),
+                    c.ip.clone(),
+                    self.host(&c.ip),
+                    c.country.as_ref().map(|cc| format!("{} {}", cc.code, cc.name)).unwrap_or_else(|| land_text(c)),
+                    local_time(c.last_seen),
+                    local_time(c.first_seen),
+                    c.software.clone(),
+                    c.version.clone(),
+                    c.mode.clone(),
+                    c.protocol.clone(),
+                    c.hits.to_string(),
+                    hint.join(" | "),
+                    postfaecher(c, dir.as_deref())
+                        .iter()
+                        .map(|(_, n, t, e)| match (e, *t) {
+                            (Some(true), _) => format!("{n} (eigenes)"),
+                            (_, "") => n.clone(),
+                            (_, t) => format!("{n} ({t})"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                ]
+            })
+            .collect();
+        let stamp = time::OffsetDateTime::from_unix_timestamp(now)
+            .ok()
+            .and_then(|u| {
+                let off = time::UtcOffset::local_offset_at(u).unwrap_or(time::UtcOffset::UTC);
+                u.to_offset(off)
+                    .format(time::macros::format_description!("[year]-[month]-[day]_[hour]-[minute]-[second]"))
+                    .ok()
+            })
+            .unwrap_or_else(|| now.to_string());
+        let path = export::target_dir().join(format!("Exchange-Verbindungen_{stamp}.csv"));
+        self.export_msg = Some(match export::write_new(&path, &export::to_csv(&header, &data)) {
+            Ok(()) => (format!("{} Zeilen exportiert: {}", data.len(), path.display()), Some(path)),
+            Err(e) => (format!("Export fehlgeschlagen: {e}"), None),
+        });
+    }
+
+    /// Detailansicht eines Benutzers (alle Typen, IPs und Geräte der letzten 24 h).
+    fn detail_window(&mut self, ctx: &egui::Context, now: i64) {
+        let Some(user) = self.detail.clone() else { return };
+        let (mut conns, fails, alerts, dir) = {
+            let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let conns: Vec<Conn> = s.model.conns.values().filter(|c| c.user.to_lowercase() == user).cloned().collect();
+            let alerts: Vec<String> =
+                s.alerts.iter().filter(|a| a.user.as_deref() == Some(user.as_str())).map(|a| a.text.clone()).collect();
+            (conns, s.failures.user_count(&user), alerts, s.directory.clone())
+        };
+        // Postfächer über alle Verbindungen des Benutzers zusammenfassen
+        let mut pf: Vec<(String, &'static str, String, Option<bool>, i64, u64, String)> = Vec::new();
+        for c in &conns {
+            for (m, name, typ, eigen) in postfaecher(c, dir.as_deref()) {
+                let mail = dir.as_deref().and_then(|d| d.get(&m.guid)).map(|i| i.mail.clone()).unwrap_or_default();
+                match pf.iter_mut().find(|p| p.0 == name && p.2 == mail) {
+                    Some(p) => {
+                        p.4 = p.4.max(m.last_seen);
+                        p.5 = p.5.saturating_add(m.hits);
+                        if !p.6.split(", ").any(|x| x == c.ip) {
+                            p.6.push_str(&format!(", {}", c.ip));
+                        }
+                    }
+                    None => pf.push((name, typ, mail, eigen, m.last_seen, m.hits, c.ip.clone())),
+                }
+            }
+        }
+        // eigenes zuerst, dann zuletzt genutzte
+        pf.sort_by(|a, b| (b.3 == Some(true)).cmp(&(a.3 == Some(true))).then(b.4.cmp(&a.4)));
+        conns.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        let user_full = conns.first().map(|c| c.user_full.clone()).unwrap_or_default();
+        // Anzeigename aus dem eigenen Postfach (AD), sonst der Kurzname
+        let anzeige = pf.iter().find(|p| p.3 == Some(true)).map(|p| p.0.clone()).unwrap_or_else(|| user.clone());
+        let fremd = pf.iter().filter(|p| p.3 == Some(false)).count();
+        let mut zu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Details")
+            .id(egui::Id::unique("detail_fenster"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::same(20)))
+            .show(ctx, |ui| {
+                ui.set_width(720.0);
+                // ---------- Kopf: wer ----------
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&anzeige).size(20.0).strong());
+                        ui.label(RichText::new(&user_full).color(f().grau));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui.button("Schließen").on_hover_text("Esc").clicked() {
+                            zu = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                // ---------- Kennzahlen ----------
+                ui.columns(3, |c| {
+                    kennzahl(&mut c[0], conns.len(), if conns.len() == 1 { "Verbindung (24 h)" } else { "Verbindungen (24 h)" }, f().akzent);
+                    kennzahl(&mut c[1], fremd, if fremd == 1 { "fremdes Postfach" } else { "fremde Postfächer" }, f().akzent);
+                    kennzahl(&mut c[2], fails, "Fehlanmeldungen (60 min)", if fails > 0 { f().rot_text } else { f().grau });
+                });
+                // ---------- Hinweise (nur wenn vorhanden) ----------
+                if !alerts.is_empty() {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(f().rot.gamma_multiply(0.10))
+                        .stroke(Stroke::new(1.0, f().rot.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for a in &alerts {
+                                ui.add(egui::Label::new(RichText::new(a).color(f().rot_text)).wrap());
+                            }
+                        });
+                }
+                let hoehe = (ctx.content_rect().height() - 320.0).max(160.0);
+                egui::ScrollArea::vertical().max_height(hoehe).min_scrolled_height(hoehe).auto_shrink([false, true]).show(ui, |ui| {
+                    // ---------- Verbindungen: eine Zeile je Gerät ----------
+                    abschnitt(ui, "VERBINDUNGEN");
+                    liste(ui, conns.len(), |ui, i| {
+                        let c = &conns[i];
+                        let st = self.state(c, now);
+                        let (farbe, text_farbe) = match st {
+                            State::Active => (f().gruen, f().gruen_text),
+                            State::Recent => (f().orange, f().orange_text),
+                            State::Idle => (f().grau, f().grau),
+                        };
+                        let client = if c.kind == Kind::Owa { browser_name(&c.software) } else { c.software.clone() };
+                        let mut titel = format!("{} · {}", c.kind.label(), client);
+                        if !c.version.is_empty() && c.kind != Kind::Owa {
+                            titel.push_str(&format!(" {}", c.version));
+                        }
+                        if !c.mode.is_empty() {
+                            titel.push_str(&format!(" ({})", c.mode));
+                        }
+                        let host = self.host(&c.ip);
+                        let land = c.country.as_ref().map(|cc| cc.name.clone()).unwrap_or_else(|| land_text(c));
+                        let fremdes_land = !model::via_microsoft_cloud(c) && c.country.as_ref().is_some_and(|cc| !self.allowed.contains(&cc.code));
+                        titelzeile(ui, RichText::new(ago(now - c.last_seen)).color(text_farbe), |ui| {
+                            dot(ui, farbe, st != State::Idle);
+                            // gekürzter Text zeigt beim Überfahren selbst den vollen Titel
+                            ui.add(egui::Label::new(RichText::new(titel).strong()).truncate());
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(20.0);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let grau = |t: String| RichText::new(t).color(f().grau);
+                            ui.label(grau(c.ip.clone()));
+                            if !host.is_empty() {
+                                ui.label(grau(format!("· {}", dns::short(&host)))).on_hover_text(&host);
+                            }
+                            ui.label(if fremdes_land { RichText::new(format!("· {land}")).color(f().rot_text).strong() } else { grau(format!("· {land}")) });
+                            ui.label(grau(format!("· seit {}", local_time(c.first_seen))));
+                            ui.label(grau(format!("· {} {}", c.hits, if c.hits == 1 { "Anfrage" } else { "Anfragen" })));
+                        });
+                    });
+                    // ---------- Postfächer ----------
+                    if !pf.is_empty() {
+                        abschnitt(ui, "GEÖFFNETE POSTFÄCHER (OUTLOOK, EWS)");
+                        liste(ui, pf.len(), |ui, i| {
+                            let (name, typ, mail, eigen, last, hits, ips) = &pf[i];
+                            let eigen = *eigen == Some(true);
+                            let art = if eigen { "eigenes Postfach" } else if typ.is_empty() { "fremd" } else { typ };
+                            titelzeile(ui, RichText::new(art).color(if eigen { f().grau } else { f().akzent }), |ui| {
+                                ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                            });
+                            let mut zeile = Vec::new();
+                            if !mail.is_empty() {
+                                zeile.push(mail.clone());
+                            }
+                            zeile.push(format!("zuletzt {}", ago(now - last)));
+                            zeile.push(format!("{hits} {}", if *hits == 1 { "Anfrage" } else { "Anfragen" }));
+                            zeile.push(format!("von {ips}"));
+                            ui.add(egui::Label::new(RichText::new(zeile.join(" · ")).color(f().grau)).wrap());
+                        });
+                        if dir.is_none() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Ohne Verbindung zum Active Directory sind nur die Postfach-GUIDs bekannt.").color(f().grau));
+                        }
+                    }
+                });
+            });
+        if zu {
+            self.detail = None;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        IST_DUNKEL.store(ui.ctx().theme() == egui::Theme::Dark, std::sync::atomic::Ordering::Relaxed);
+        // Relative Zeiten ("vor 12 s") jede Sekunde aktualisieren
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let now = now();
+        let (rows, errors, files, last_poll, stats, no_header, alerts, geo_status, kacheln, dir, dir_status) = {
+            let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let dir = s.directory.clone();
+            // Kachelzahlen unabhängig vom Typ-Filter und der Suche, damit man jederzeit wechseln kann
+            let mut kacheln = (std::collections::HashSet::new(), 0usize, 0usize, 0usize, 0usize);
+            for c in s.model.conns.values().filter(|c| self.state(c, now) == State::Active && !(self.hide_system && is_system(c))) {
+                kacheln.0.insert(c.user.to_lowercase());
+                match c.kind {
+                    Kind::Outlook => kacheln.1 += 1,
+                    Kind::Owa => kacheln.2 += 1,
+                    Kind::Mobile => kacheln.3 += 1,
+                    Kind::Ews => kacheln.4 += 1,
+                }
+            }
+            let f = self.filter.to_lowercase();
+            let mut rows: Vec<Conn> = s
+                .model
+                .conns
+                .values()
+                .filter(|c| match c.kind {
+                    Kind::Outlook => self.show_outlook,
+                    Kind::Owa => self.show_owa,
+                    Kind::Mobile => self.show_mobile,
+                    Kind::Ews => self.show_ews,
+                })
+                .filter(|c| !self.hide_system || !is_system(c))
+                .filter(|c| self.show_old || now - c.last_seen <= RECENT_SECS.max(self.active_secs(c.kind) * 2))
+                .filter(|c| {
+                    f.is_empty()
+                        || c.user_full.to_lowercase().contains(&f)
+                        || c.user.to_lowercase().contains(&f)
+                        || c.ip.contains(&f)
+                        || self.host(&c.ip).to_lowercase().contains(&f)
+                        // auch nach Postfach suchen: wer greift auf „Beratungsstelle“ zu?
+                        || postfaecher(c, dir.as_deref()).iter().any(|p| p.1.to_lowercase().contains(&f))
+                })
+                .cloned()
+                .collect();
+            let rank = |c: &Conn| match self.state(c, now) {
+                State::Active => 0,
+                State::Recent => 1,
+                State::Idle => 2,
+            };
+            let low = |t: &str| t.to_lowercase();
+            let land = |c: &Conn| land_text(c);
+            rows.sort_by(|a, b| {
+                let o = match self.sort_col {
+                    0 => rank(a).cmp(&rank(b)),
+                    1 => a.kind.label().cmp(b.kind.label()),
+                    2 => low(&a.user).cmp(&low(&b.user)),
+                    3 => a.ip.parse::<std::net::IpAddr>().ok().cmp(&b.ip.parse::<std::net::IpAddr>().ok()),
+                    4 => low(&self.host(&a.ip)).cmp(&low(&self.host(&b.ip))),
+                    5 => land(a).cmp(&land(b)),
+                    6 | 7 => a.last_seen.cmp(&b.last_seen),
+                    8 => low(&a.software).cmp(&low(&b.software)),
+                    9 => low(&a.mode).cmp(&low(&b.mode)),
+                    10 => low(&a.protocol).cmp(&low(&b.protocol)),
+                    11 => a.hits.cmp(&b.hits),
+                    _ => low(&postfach_text(a, dir.as_deref())).cmp(&low(&postfach_text(b, dir.as_deref()))),
+                };
+                let o = if self.sort_desc { o.reverse() } else { o };
+                // Bei Gleichstand: zuletzt aktive zuerst
+                o.then(b.last_seen.cmp(&a.last_seen))
+            });
+            let geo_status = (geo::status_kurz(s.geo.as_deref()), geo::status_line(s.geo.as_deref(), now));
+            (rows, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, kacheln, dir, s.dir_status.clone())
+        };
+        // Personen über alle Zugriffsarten (Kurzname) und Verbindungen je Typ
+        let (active_users, n_outlook, n_owa, n_mobile, n_ews) = kacheln;
+
+        let flagged: std::collections::HashSet<&str> = alerts.iter().filter_map(|a| a.user.as_deref()).collect();
+        let red = f().rot_text;
+        let green = f().gruen;
+        let amber = f().orange;
+        let grey = f().grau;
+
+        // ---------- Seitenleiste: Filter, Export, Ersteller ----------
+        egui::Panel::left("nav")
+            .exact_size(250.0)
+            .resizable(false)
+            .frame(Frame::new().fill(f().seitenleiste).inner_margin(Margin::symmetric(16, 20)))
+            .show(ui, |ui| {
+                ui.set_max_width(250.0 - 32.0);
+                // Fußbereich (Status, Version) bekommt einen eigenen Platz unten – so überdeckt er
+                // bei kleinem Fenster nie die Knöpfe; der obere Teil scrollt dann.
+                egui::Panel::bottom("nav_fuss").frame(Frame::new().inner_margin(Margin { top: 10, ..Default::default() })).show(ui, |ui| {
+                    // Zusatzansicht bewusst unauffällig als kleiner Link – aber immer sichtbar
+                    let (link, ziel, tipp) = match self.ansicht {
+                        Ansicht::Verbindungen => ("SMTP-Einlieferung »", Ansicht::Smtp, "Geräte und Programme, die per SMTP Mails einliefern (z. B. Kopierer)"),
+                        Ansicht::Smtp => ("« Verbindungen", Ansicht::Verbindungen, "Zurück zur Hauptansicht"),
+                    };
+                    if ui.link(RichText::new(link).size(12.0)).on_hover_text(tipp).clicked() {
+                        self.ansicht = ziel;
+                    }
+                    ui.add_space(6.0);
+                    // je eine kurze Zeile, Einzelheiten beim Überfahren
+                    let zeile = |ui: &mut egui::Ui, (kurz, lang): &(String, String)| {
+                        ui.add(egui::Label::new(RichText::new(kurz).size(11.0).color(f().grau)).truncate()).on_hover_text(lang);
+                    };
+                    if !dir_status.0.is_empty() {
+                        zeile(ui, &dir_status);
+                    }
+                    zeile(ui, &geo_status);
+                    ui.add_space(4.0);
+                    // Urheberangabe wie in sigadmin: eine Zeile, klein
+                    ui.label(RichText::new(format!("v{} · Christian Strunk", env!("CARGO_PKG_VERSION"))).size(11.0).color(f().grau));
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // etwas engere Zeilenabstände als im Hauptbereich (Bildlauf nur noch bei sehr kleinen Fenstern)
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(RichText::new("Exchange-Monitor").size(22.0).strong());
+                    ui.label(RichText::new("Verbindungen live").color(f().grau));
+                    ui.add_space(8.0);
+
+                    // Filter und Export gelten nur für die Verbindungen
+                    if self.ansicht == Ansicht::Verbindungen {
+                        abschnitt(ui, "ANZEIGEN");
+                        // zweispaltig, damit die Leiste auch bei normaler Bildschirmhöhe ohne Scrollen passt
+                        egui::Grid::new("typen").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                            ui.checkbox(&mut self.show_outlook, "Outlook");
+                            ui.checkbox(&mut self.show_owa, "OWA");
+                            ui.end_row();
+                            ui.checkbox(&mut self.show_mobile, "Handy");
+                            ui.checkbox(&mut self.show_ews, "EWS").on_hover_text("Exchange Web Services: Mac-Outlook, Apple Mail, Programme, Skripte.\nNebenzugriffe von Office unter Windows werden nicht als eigene Zeile gezeigt.");
+                            ui.end_row();
+                        });
+
+                        abschnitt(ui, "AKTIV, WENN ZULETZT VOR");
+                        ui.spacing_mut().slider_width = 120.0;
+                        ui.label("Outlook / OWA");
+                        ui.add(egui::Slider::new(&mut self.active_min, 1..=30).suffix(" min"));
+                        ui.label("Handy");
+                        ui.add(egui::Slider::new(&mut self.mobile_active_min, 5..=120).suffix(" min"));
+
+                        abschnitt(ui, "OPTIONEN");
+                        ui.checkbox(&mut self.hide_system, "Systemzugriffe ausblenden")
+                            .on_hover_text("Exchange-Überwachung (HealthMailbox), Systemkonten, Zugriffe vom Server selbst und Outlook-Einträge anderer Programme");
+                        ui.checkbox(&mut self.show_old, "Ältere anzeigen (bis 24 h)");
+                        if ui
+                            .button(format!("Erlaubte Länder ({}) …", self.allowed.len()))
+                            .on_hover_text("Anmeldungen aus anderen Ländern erzeugen einen Hinweis")
+                            .clicked()
+                        {
+                            self.laender_edit = self.allowed.clone();
+                            self.laender_suche.clear();
+                            self.laender_msg = None;
+                            self.laender_open = true;
+                        }
+
+                        ui.add_space(14.0);
+                        if knopf(ui, "CSV exportieren") {
+                            self.export(&rows, &alerts, now);
+                        }
+                        if let Some((msg, path)) = self.export_msg.clone() {
+                            ui.label(RichText::new(msg).small().color(f().grau));
+                            ui.horizontal(|ui| {
+                                if let Some(p) = path {
+                                    if ui.small_button("Ordner öffnen").clicked() {
+                                        open_in_explorer(&p);
+                                    }
+                                }
+                                if ui.small_button("Ausblenden").clicked() {
+                                    self.export_msg = None;
+                                }
+                            });
+                        }
+                    }
+
+                });
+            });
+
+        // ---------- Statuszeile ----------
+        egui::Panel::bottom("bottom")
+            .frame(Frame::new().fill(f().hintergrund).inner_margin(Margin::symmetric(24, 6)))
+            .show(ui, |ui| {
+                // Eine kurze Zeile; Pfade und Hinweise beim Überfahren
+                let dirs: Vec<String> = self.dirs.iter().map(|d| d.display().to_string()).collect();
+                let mut text = format!(
+                    "{} Logordner  ·  {} Dateien  ·  {} Zeilen gelesen, {} erkannt",
+                    dirs.len(),
+                    tausend(files as u64),
+                    tausend(stats.lines as u64),
+                    tausend(stats.events as u64),
+                );
+                if no_header > 0 {
+                    text.push_str(&format!("  ·  {no_header} ohne Kopfzeile"));
+                }
+                let tipp = format!(
+                    "Gelesene Logordner:\n{}\n\nLogs werden von Exchange verzögert geschrieben.\nSoftware/Version sind Angaben des Clients.",
+                    dirs.join("\n")
+                );
+                ui.add(egui::Label::new(RichText::new(text).size(10.5).color(f().grau)).truncate()).on_hover_text(tipp);
+            });
+
+        // ---------- Hauptbereich ----------
+        egui::CentralPanel::default_margins().frame(Frame::new().fill(f().hintergrund).inner_margin(Margin::same(24))).show(ui, |ui| {
+            if self.ansicht == Ansicht::Smtp {
+                self.smtp_view(ui, now, dir.as_deref());
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading(RichText::new("Verbindungen").strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Live aus den Exchange-Logs  ·  letzte Prüfung {}",
+                            if last_poll > 0 { local_time(last_poll) } else { "–".into() }
+                        ))
+                        .color(f().grau),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let such_id = ui.make_persistent_id("suche");
+                    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                        ui.memory_mut(|m| m.request_focus(such_id));
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .id(such_id)
+                            .hint_text("Suchen: Benutzer, IP, Rechner oder Postfach (Strg+F)")
+                            .desired_width(260.0)
+                            .margin(Margin::symmetric(10, 6)),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+
+            // Kacheln
+            // 6 Kacheln in einer Reihe; bei schmalem Fenster 2×3 bzw. 3×2 statt abgeschnitten
+            let breit = ui.available_width();
+            let je_reihe = [6.0, 3.0, 2.0].into_iter().find(|n| (breit - (n - 1.0) * 10.0) / n >= 165.0).unwrap_or(2.0);
+            let w = ((breit - (je_reihe - 1.0) * 10.0) / je_reihe).floor();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                // Klick auf eine Typ-Kachel filtert nach diesem Typ, erneuter Klick zeigt wieder alle
+                let aktuell = [self.show_outlook, self.show_owa, self.show_mobile, self.show_ews];
+                let alle = aktuell.iter().all(|x| *x);
+                let mut neu = None;
+                if kachel(ui, w, active_users.len(), "aktive Benutzer", f().gruen, Some(false), "Klicken: alle Typen anzeigen") && !alle {
+                    neu = Some([true; 4]);
+                }
+                for (i, (n, text)) in [(n_outlook, "Outlook aktiv"), (n_owa, "OWA aktiv"), (n_mobile, "Handy aktiv"), (n_ews, "EWS aktiv")].into_iter().enumerate() {
+                    // nur dieser Typ gewählt?
+                    let mut einzeln = [false; 4];
+                    einzeln[i] = true;
+                    let nur = aktuell == einzeln;
+                    let tipp = if nur { "Klicken: wieder alle anzeigen" } else { "Klicken: nur diesen Typ anzeigen" };
+                    if kachel(ui, w, n, text, f().akzent, Some(nur), tipp) {
+                        neu = Some(if nur { [true; 4] } else { einzeln });
+                    }
+                }
+                kachel(ui, w, alerts.len(), "Hinweise", f().rot, None, "");
+                if let Some([o, ow, m, e]) = neu {
+                    (self.show_outlook, self.show_owa, self.show_mobile, self.show_ews) = (o, ow, m, e);
+                }
+            });
+            ui.add_space(10.0);
+
+            for e in &errors {
+                Frame::new()
+                    .fill(f().rot.gamma_multiply(0.12))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(format!("Fehler: {e}")).color(f().rot_text));
+                    });
+                ui.add_space(6.0);
+            }
+
+            if !alerts.is_empty() {
+                Frame::new()
+                    .fill(f().rot.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, f().rot.gamma_multiply(0.35)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::CollapsingHeader::new(RichText::new(format!("Hinweise ({})", alerts.len())).color(f().rot_text).strong())
+                            .id_salt("alerts")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                                    for a in alerts.iter().take(50) {
+                                        let r = ui.add(egui::Label::new(RichText::new(&a.text).color(f().rot_text)).sense(egui::Sense::click()));
+                                        if let Some(u) = &a.user {
+                                            if r.on_hover_text("Doppelklick: Details").double_clicked() {
+                                                self.detail = Some(u.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                ui.add_space(10.0);
+            }
+
+            if rows.is_empty() {
+                karte(ui, 24, |ui| {
+                    ui.vertical_centered(|ui| ui.label(RichText::new("Keine Verbindungen im gewählten Zeitraum.").color(f().grau)));
+                });
+                return;
+            }
+            let active_bg = f().gruen.gamma_multiply(f().tint_aktiv);
+            let recent_bg = f().orange.gamma_multiply(f().tint_kuerzlich);
+            karte(ui, 8, |ui| {
+            // Nur Scrollleiste/Mausrad – Ziehen würde Klick und Doppelklick der Zeilen abfangen
+            egui::ScrollArea::horizontal()
+                .id_salt("tabelle_h")
+                .scroll_source(egui::containers::scroll_area::ScrollSource { drag: egui::containers::scroll_area::DragScroll::Never, ..Default::default() })
+                .show(ui, |ui| {
+            let visible: Vec<usize> = (0..HEADERS.len()).filter(|i| !self.hidden_cols[*i]).collect();
+            let mut tb = TableBuilder::new(ui)
+                // feste ID: das Spaltenmenü bleibt beim Umschalten offen; ändert sich die Spaltenzahl,
+                // setzt egui_extras die gespeicherten Breiten selbst zurück
+                .id_salt("tabelle")
+                .sense(egui::Sense::click())
+                // Streifen zeichnen wir selbst (eine Fläche je Zeile), sonst überdecken sie die Statustönung
+                .striped(false)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            for (n, &i) in visible.iter().enumerate() {
+                tb = tb.column(if n + 1 == visible.len() { Column::remainder().at_least(70.0) } else { col_spec(i) });
+            }
+            let mut spalten_geaendert = false;
+            tb
+                .header(30.0, |mut h| {
+                    for &i in &visible {
+                        let t = &HEADERS[i];
+                        h.col(|ui| {
+                            let active = self.sort_col == i;
+                            let resp = ui.add(
+                                egui::Button::selectable(active, RichText::new(*t).strong().color(if active { f().akzent } else { f().grau })).frame(false),
+                            );
+                            if active {
+                                // Sortierpfeil zeichnen (unabhängig von Schriftarten)
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                let c = r.center();
+                                let (tip, base) = if self.sort_desc { (4.0, -4.0) } else { (-4.0, 4.0) };
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    vec![egui::pos2(c.x - 4.0, c.y + base), egui::pos2(c.x + 4.0, c.y + base), egui::pos2(c.x, c.y + tip)],
+                                    f().akzent,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            let resp = resp.on_hover_text("Klicken zum Sortieren · Rechtsklick: Spalten auswählen");
+                            // Menü bleibt offen, bis man daneben klickt (mehrere Spalten nacheinander)
+                            egui::Popup::context_menu(&resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    if spalten_menu(ui, &mut self.hidden_cols) {
+                                        spalten_geaendert = true;
+                                    }
+                                });
+                            if resp.clicked() {
+                                if active {
+                                    self.sort_desc = !self.sort_desc;
+                                } else {
+                                    self.sort_col = i;
+                                    self.sort_desc = DESC_FIRST.contains(&i);
+                                }
+                            }
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    let sicht = body.ui_mut().clip_rect();
+                    let streifen = body.ui_mut().visuals().faint_bg_color;
+                    body.rows(28.0, rows.len(), |mut row| {
+                        let c = &rows[row.index()];
+                        let st = self.state(c, now);
+                        let ungerade = row.index() % 2 == 1;
+                        let (bg, color, label) = match st {
+                            State::Active => (Some(active_bg), green, "aktiv"),
+                            State::Recent => (Some(recent_bg), amber, "kürzlich"),
+                            State::Idle => (ungerade.then_some(streifen), grey, "inaktiv"),
+                        };
+                        // Punkt in Signalfarbe, Beschriftung in der dunkleren Textvariante (Kontrast)
+                        let text_color = match st {
+                            State::Active => f().gruen_text,
+                            State::Recent => f().orange_text,
+                            State::Idle => f().grau,
+                        };
+                        let strong = st == State::Active;
+                        let host = self.host(&c.ip);
+                        let is_flagged = flagged.contains(c.user.to_lowercase().as_str());
+                        let cloud = model::via_microsoft_cloud(c);
+                        let foreign = !cloud && c.country.as_ref().is_some_and(|cc| !self.allowed.contains(&cc.code));
+                        let cells: [String; 12] = [
+                            c.kind.label().to_string(),
+                            c.user.clone(),
+                            c.ip.clone(),
+                            dns::short(&host).to_string(),
+                            land_text(c),
+                            ago(now - c.last_seen),
+                            local_time(c.last_seen),
+                            if c.version.is_empty() { c.software.clone() } else { format!("{} {}", c.software, c.version) },
+                            c.mode.clone(),
+                            c.protocol.clone(),
+                            c.hits.to_string(),
+                            postfach_text(c, dir.as_deref()),
+                        ];
+                        // Tönung hinter dem Text: in der ersten Zelle einen Platzhalter anlegen und nach der
+                        // Zeile mit einer einzigen Fläche über die ganze Zeile füllen (keine Kästchen/Überlappung)
+                        let mut flaeche: Option<(egui::Painter, egui::layers::ShapeIdx)> = None;
+                        // Hover-Hervorhebung ebenfalls in der Zeilenfläche (egui_extras würde je Zelle zeichnen)
+                        row.set_hovered(false);
+                        let mut paint = |ui: &mut egui::Ui| {
+                            if flaeche.is_none() {
+                                flaeche = Some((ui.painter().clone(), ui.painter().add(egui::Shape::Noop)));
+                            }
+                        };
+                        for &col in &visible {
+                            if col == 0 {
+                                row.col(|ui| {
+                                    paint(ui);
+                                    dot(ui, color, st != State::Idle);
+                                    ui.add(egui::Label::new(RichText::new(label).color(text_color).strong()).selectable(false));
+                                });
+                                continue;
+                            }
+                            // i: Index in `cells` (Spalte col = i + 1)
+                            let i = col - 1;
+                            let leer = cells[i].is_empty();
+                            let text = if leer { "–".to_string() } else if i == 7 && c.kind == Kind::Owa { browser_name(&cells[i]) } else { cells[i].clone() };
+                            let (_, resp) = row.col(|ui| {
+                                paint(ui);
+                                let mut t = RichText::new(text);
+                                if leer {
+                                    t = t.color(f().grau);
+                                }
+                                if (i == 1 && is_flagged) || (i == 4 && foreign) {
+                                    t = t.color(red).strong();
+                                } else if strong {
+                                    t = t.strong();
+                                } else if st == State::Idle {
+                                    t = t.color(grey);
+                                }
+                                // nicht markierbar, damit Klick/Doppelklick bei der Zeile ankommt
+                                ui.add(egui::Label::new(t).truncate().selectable(false));
+                            });
+                            if i == 1 {
+                                let hints: Vec<&str> = alerts
+                                    .iter()
+                                    .filter(|a| a.user.as_deref() == Some(c.user.to_lowercase().as_str()))
+                                    .map(|a| a.text.as_str())
+                                    .collect();
+                                let mut tip = format!("{}\nerstmals gesehen: {}", c.user_full, local_time(c.first_seen));
+                                for h in hints {
+                                    tip.push_str(&format!("\nHinweis: {h}"));
+                                }
+                                resp.on_hover_text(tip + "\nDoppelklick: Details");
+                            } else if i == 3 && !host.is_empty() {
+                                resp.on_hover_text(&host);
+                            } else if i == 11 && !c.mailboxes.is_empty() {
+                                resp.on_hover_text(postfach_tipp(c, dir.as_deref(), now));
+                            } else if i == 7 && !cells[i].is_empty() {
+                                // vollständige Angabe des Clients (User-Agent) beim Überfahren
+                                resp.on_hover_text(&cells[i]);
+                            } else if i == 4 {
+                                if let Some(cc) = &c.country {
+                                    let note = if cloud {
+                                        " – Microsoft-Cloud (Outlook-App), nicht der Standort des Benutzers"
+                                    } else if foreign {
+                                        " – nicht in der Liste erlaubter Länder"
+                                    } else {
+                                        ""
+                                    };
+                                    resp.on_hover_text(format!("{} ({}){note}", cc.name, cc.code));
+                                }
+                            }
+                        }
+                        let r = row.response().rect;
+                        let ueber = row.response().ctx.pointer_hover_pos().is_some_and(|pos| r.intersect(sicht).contains(pos));
+                        let bg = if ueber { Some(bg.map_or(f().hover, |c| c.gamma_multiply(1.8))) } else { bg };
+                        if let (Some(bg), Some((p, idx))) = (bg, flaeche) {
+                            // auf den sichtbaren Tabellenbereich begrenzt (Scrollen, halb sichtbare Zeilen)
+                            let clip = r.intersect(sicht);
+                            let mut p = p;
+                            p.set_clip_rect(clip);
+                            p.set(idx, egui::Shape::rect_filled(r, 0.0, bg));
+                        }
+                        if row.response().double_clicked() {
+                            self.detail = Some(c.user.to_lowercase());
+                        }
+                    });
+                });
+            if spalten_geaendert {
+                spalten_speichern(&self.hidden_cols);
+            }
+            });
+            });
+        });
+        self.detail_window(ui.ctx(), now);
+        self.geo_window(ui.ctx());
+        self.laender_window(ui.ctx());
+    }
+
+    /// Auswahl der Länder, aus denen Anmeldungen als normal gelten.
+    fn laender_window(&mut self, ctx: &egui::Context) {
+        if !self.laender_open {
+            return;
+        }
+        let mut open = true;
+        let mut speichern = false;
+        egui::Window::new("Erlaubte Länder")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([420.0, 560.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Anmeldungen aus nicht angehakten Ländern erzeugen einen Hinweis.").color(f().grau));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.laender_suche)
+                        .hint_text("Land oder Code suchen")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("DACH + Benelux").clicked() {
+                        self.laender_edit = geo::default_allowed();
+                    }
+                    if ui.small_button("Keine").clicked() {
+                        self.laender_edit.clear();
+                    }
+                    ui.label(RichText::new(format!("{} ausgewählt", self.laender_edit.len())).color(f().grau).small());
+                });
+                ui.separator();
+                let q = self.laender_suche.to_lowercase();
+                egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
+                    // Angehakte zuerst, dann alphabetisch
+                    let mut liste: Vec<&(&str, &str)> = laender::LAENDER
+                        .iter()
+                        .filter(|(c, n)| q.is_empty() || n.to_lowercase().contains(&q) || c.to_lowercase() == q)
+                        .collect();
+                    liste.sort_by_key(|(c, _)| !self.allowed.contains(*c)); // Reihenfolge springt beim Anhaken nicht
+                    for (code, name) in liste {
+                        let mut an = self.laender_edit.contains(*code);
+                        if ui.checkbox(&mut an, format!("{code}   {name}")).changed() {
+                            if an {
+                                self.laender_edit.insert(code.to_string());
+                            } else {
+                                self.laender_edit.remove(*code);
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                if let Some((m, err)) = &self.laender_msg {
+                    ui.label(RichText::new(m).color(if *err { f().rot } else { f().grau }).small());
+                }
+                if knopf(ui, "Übernehmen und speichern") {
+                    speichern = true;
+                }
+            });
+        if speichern {
+            let path = geo::allowed_path();
+            match geo::save_allowed(&path, &self.laender_edit) {
+                Ok(()) => {
+                    self.allowed = self.laender_edit.clone();
+                    self.shared.lock().unwrap_or_else(|p| p.into_inner()).allowed = self.allowed.clone();
+                    self.laender_open = false;
+                }
+                Err(e) => {
+                    self.laender_msg = Some((format!("Speichern fehlgeschlagen ({}): {e}", path.display()), true));
+                }
+            }
+        }
+        if !open {
+            self.laender_open = false;
+        }
+    }
+
+    /// Fenster mit dem Ergebnis der GeoIP-Prüfung beim Start.
+    fn geo_window(&mut self, ctx: &egui::Context) {
+        let popup = self.shared.lock().unwrap_or_else(|p| p.into_inner()).geo_popup.clone();
+        let Some((msg, error, busy)) = popup else { return };
+        let mut close = false;
+        egui::Window::new("GeoIP-Datenbank")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.strong("Bitte warten …");
+                    });
+                }
+                let col = if error { f().rot_text } else { ui.visuals().text_color() };
+                ui.label(RichText::new(&msg).color(col));
+                ui.add_space(6.0);
+                ui.label(RichText::new(geo::ATTRIBUTION).small());
+                if !busy {
+                    ui.add_space(6.0);
+                    if ui.button("   OK   ").clicked() {
+                        close = true;
+                    }
+                }
+            });
+        if close {
+            self.shared.lock().unwrap_or_else(|p| p.into_inner()).geo_popup = None;
+        }
+    }
+}
+
+/// Lesbarer Browser aus dem User-Agent für OWA, z. B. "Edge 131 · Windows".
+/// Unbekannte Kennungen werden unverändert angezeigt.
+fn browser_name(ua: &str) -> String {
+    let ver = |key: &str| {
+        ua.find(key).map(|p| ua[p + key.len()..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+    };
+    let browser = if let Some(v) = ver("Edg/") {
+        format!("Edge {v}")
+    } else if let Some(v) = ver("OPR/") {
+        format!("Opera {v}")
+    } else if let Some(v) = ver("Firefox/") {
+        format!("Firefox {v}")
+    } else if let Some(v) = ver("Chrome/") {
+        format!("Chrome {v}")
+    } else if ua.contains("Safari/") {
+        ver("Version/").map(|v| format!("Safari {v}")).unwrap_or_else(|| "Safari".into())
+    } else {
+        return ua.to_string();
+    };
+    let browser = browser.trim_end().to_string();
+    let os = if ua.contains("iPhone") {
+        "iPhone"
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Mac OS X") {
+        "macOS"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        ""
+    };
+    if os.is_empty() { browser } else { format!("{browser} · {os}") }
+}
+
+#[cfg(test)]
+mod tests_ui {
+    use super::browser_name;
+
+    #[test]
+    fn tausender() {
+        assert_eq!(super::tausend(0), "0");
+        assert_eq!(super::tausend(999), "999");
+        assert_eq!(super::tausend(76266), "76.266");
+        assert_eq!(super::tausend(1234567), "1.234.567");
+    }
+
+    #[test]
+    fn browser_names() {
+        let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0";
+        assert_eq!(browser_name(edge), "Edge 131 · Windows");
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+        assert_eq!(browser_name(chrome), "Chrome 131 · Windows");
+        let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+        assert_eq!(browser_name(safari), "Safari 17 · macOS");
+        assert_eq!(browser_name("Firefox/128.0 (X11; Linux)"), "Firefox 128 · Linux");
+        assert_eq!(browser_name("python-requests/2.31"), "python-requests/2.31");
+        assert_eq!(browser_name("Edg/"), "Edge");
+    }
+}
+
+/// Anzeige für die Spalte „Land“.
+fn land_text(c: &Conn) -> String {
+    match &c.country {
+        Some(cc) => cc.code.clone(),
+        None => match c.ip.parse::<std::net::IpAddr>() {
+            Ok(ip) if dns::is_internal(&ip) => "intern".into(),
+            Ok(ip) if ip.is_loopback() => "lokal".into(),
+            _ => String::new(),
+        },
+    }
+}
+
+/// Öffnet den Explorer mit markierter Datei (absoluter Pfad zu explorer.exe, kein PATH).
+fn open_in_explorer(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path.as_os_str());
+        let _ = std::process::Command::new(root.join("explorer.exe")).arg(arg).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+fn default_dirs() -> Vec<PathBuf> {
+    let base = std::env::var_os("ExchangeInstallPath")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Microsoft\Exchange Server\V15"));
+    let log = base.join("Logging");
+    // Exchange 2013+: "RPC Client Access"; ältere Angaben/Varianten: "RpcClientAccess"
+    let rca = ["RPC Client Access", "RpcClientAccess"]
+        .iter()
+        .map(|n| log.join(n))
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| log.join("RPC Client Access"));
+    vec![
+        // Outlook (MAPI über HTTP): die echte Client-IP steht nur im Frontend-Log HttpProxy\Mapi
+        log.join("HttpProxy").join("Mapi"),
+        // Outlook-Modus (Cached/Online) und Version: MapiHttp-Log des Postfachdienstes
+        log.join("MapiHttp").join("Mailbox"),
+        rca,
+        log.join("HttpProxy").join("Owa"),
+        log.join("HttpProxy").join("Eas"),
+        // EWS: Mac-Outlook, Apple Mail, Programme, Skripte (Office-Nebenzugriffe werden ausgefiltert)
+        log.join("HttpProxy").join("Ews"),
+    ]
+}
+
+/// Exchange-interne Zugriffe (Überwachung, Systemkonten, Server selbst, Nicht-Outlook-RCA).
+fn is_system(c: &Conn) -> bool {
+    is_system_user(&c.user_full)
+        || c.ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || (c.kind == Kind::Outlook && !c.software.to_lowercase().contains("outlook"))
+}
+
+/// Standardordner der Nachrichtenverfolgung (Transportdienst).
+fn default_tracking_dir() -> PathBuf {
+    std::env::var_os("ExchangeInstallPath")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Microsoft\Exchange Server\V15"))
+        .join("TransportRoles")
+        .join("Logs")
+        .join("MessageTracking")
+}
+
+fn parse_args() -> Result<(Vec<PathBuf>, PathBuf), String> {
+    let mut dirs = Vec::new();
+    let mut tracking = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--log-dir") => match args.next() {
+                Some(p) => dirs.push(PathBuf::from(p)),
+                None => return Err("--log-dir benötigt einen Pfad".into()),
+            },
+            Some("--tracking-dir") => match args.next() {
+                Some(p) => tracking = Some(PathBuf::from(p)),
+                None => return Err("--tracking-dir benötigt einen Pfad".into()),
+            },
+            _ => {
+                return Err(format!(
+                    "Unbekannter Parameter: {}\n\nAufruf: exoutlook.exe [--log-dir <Pfad>]... [--tracking-dir <Pfad>]\nStandard: %ExchangeInstallPath%\\Logging\\HttpProxy\\Mapi, MapiHttp\\Mailbox, RPC Client Access, HttpProxy\\Owa, HttpProxy\\Eas",
+                    a.to_string_lossy()
+                ))
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs = default_dirs();
+    }
+    Ok((dirs, tracking.unwrap_or_else(default_tracking_dir)))
+}
+
+#[cfg(windows)]
+mod win {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, typ: u32) -> i32;
+    }
+
+    /// DLLs nur noch aus System32 laden (Schutz gegen DLL-Planting im Programmordner).
+    pub fn harden_dll_search() {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        unsafe {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+
+    /// Hinweis (Info-Symbol) statt Fehler
+    pub fn message_info(text: &str) {
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, c) = (w(text), w("Exchange-Monitor"));
+        unsafe {
+            MessageBoxW(core::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x40);
+        }
+    }
+
+    pub fn message(text: &str) {
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, c) = (w(text), w("Exchange Outlook-Monitor"));
+        unsafe {
+            MessageBoxW(core::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x10);
+        }
+    }
+}
+
+fn fail(msg: &str) {
+    #[cfg(windows)]
+    win::message(msg);
+    eprintln!("{msg}");
+}
+
+/// Fenster + Ereignisschleife; gezeichnet wird per Software (siehe raster.rs).
+struct Runner {
+    app: App,
+    ctx: egui::Context,
+    window: Option<Rc<Window>>,
+    state: Option<egui_winit::State>,
+    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    raster: raster::Raster,
+    next_repaint: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Runner {
+    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let icon = winit::window::Icon::from_rgba(include_bytes!("../res/icon64.rgba").to_vec(), 64, 64).ok();
+        let attrs = Window::default_attributes()
+            .with_title(FENSTERTITEL)
+            .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 820.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(1000.0, 560.0))
+            .with_window_icon(icon);
+        let window = Rc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        let state = egui_winit::State::new(
+            self.ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(4096),
+        );
+        self.window = Some(window);
+        self.surface = Some(surface);
+        self.state = Some(state);
+        Ok(())
+    }
+
+    fn paint(&mut self) {
+        let (Some(window), Some(state), Some(surface)) = (&self.window, &mut self.state, &mut self.surface) else {
+            return;
+        };
+        let raw = state.take_egui_input(window);
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| app.ui(ui));
+        state.handle_platform_output(window, out.platform_output);
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                self.raster.set_texture(*id, delta);
+            }
+        }
+        let size = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+            if surface.resize(w, h).is_ok() {
+                if let Ok(mut buf) = surface.buffer_mut() {
+                    let clear = self.ctx.style_of(self.ctx.theme()).visuals.panel_fill;
+                    self.raster.render(&prims, out.pixels_per_point, &mut buf, w.get() as usize, h.get() as usize, clear);
+                    let _ = buf.present();
+                }
+            }
+        }
+        for id in &out.textures_delta.free {
+            self.raster.free_texture(id);
+        }
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::from_secs(1))
+            .min(Duration::from_secs(1));
+        self.next_repaint = Some(Instant::now() + delay);
+    }
+}
+
+impl ApplicationHandler for Runner {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none() {
+            if let Err(e) = self.init(el) {
+                self.error = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let (Some(window), Some(state)) = (&self.window, &mut self.state) else { return };
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::RedrawRequested => self.paint(),
+            _ => {
+                let resp = state.on_window_event(window, &event);
+                if resp.repaint || matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let (Some(t), Some(window)) = (self.next_repaint, &self.window) {
+            if Instant::now() >= t {
+                self.next_repaint = None;
+                window.request_redraw();
+            } else {
+                el.set_control_flow(ControlFlow::WaitUntil(t));
+                return;
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1)));
+    }
+}
+
+/// Fenstertitel; auch zum Wiederfinden des Fensters beim zweiten Start
+const FENSTERTITEL: &str = "Exchange-Monitor – Verbindungen live";
+
+fn main() {
+    #[cfg(windows)]
+    win::harden_dll_search();
+
+    // Nur einmal pro Server (über alle RDP-Sitzungen)
+    #[cfg(windows)]
+    match instanz::pruefen(FENSTERTITEL) {
+        instanz::Ergebnis::Erste => {}
+        instanz::Ergebnis::Vorgeholt => return,
+        instanz::Ergebnis::Laeuft(text) => {
+            win::message_info(&text);
+            return;
+        }
+    }
+
+    let (dirs, tracking_dir) = match parse_args() {
+        Ok(d) => d,
+        Err(e) => {
+            fail(&e);
+            std::process::exit(2);
+        }
+    };
+
+    let event_loop = match EventLoop::new() {
+        Ok(el) => el,
+        Err(e) => {
+            fail(&format!("Fenster konnte nicht erstellt werden:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+    let ctx = egui::Context::default();
+    stil(&ctx);
+    let mut runner = Runner {
+        app: App::new(dirs, tracking_dir, ctx.clone()),
+        ctx,
+        window: None,
+        state: None,
+        surface: None,
+        raster: raster::Raster::default(),
+        next_repaint: None,
+        error: None,
+    };
+    let res = event_loop.run_app(&mut runner);
+    if let Some(e) = runner.error.or(res.err().map(|e| e.to_string())) {
+        fail(&format!("Fenster konnte nicht erstellt werden:\n{e}"));
+        std::process::exit(1);
+    }
+}
