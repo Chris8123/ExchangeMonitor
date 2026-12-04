@@ -5,7 +5,7 @@
 <h1 align="center">Exchange-Monitor</h1>
 
 <p align="center">
-  Zeigt <b>live</b>, wer gerade per <b>Outlook, OWA oder Handy</b> mit dem Exchange-Server verbunden ist –<br>
+  Zeigt <b>live</b>, wer gerade per <b>Outlook, OWA, Handy oder EWS</b> mit dem Exchange-Server verbunden ist –<br>
   mit Benutzer, IP-Adresse, Rechnername, Land und Hinweisen auf auffällige Anmeldungen.
 </p>
 
@@ -58,9 +58,13 @@
 |---|---|
 | ![Details](docs/screenshots/details.png) | ![Erlaubte Länder](docs/screenshots/erlaubte-laender.png) |
 
-| Geöffnete Postfächer (Spalte und Suche) |
+| Geöffnete Postfächer (Spalte und Suche) | EWS-Zugriffe (Kachel als Filter) |
+|---|---|
+| ![Postfächer](docs/screenshots/postfaecher.png) | ![EWS](docs/screenshots/ews.png) |
+
+| Reiter „SMTP-Einlieferung“ (Kopierer, Scanner, Programme) |
 |---|
-| ![Postfächer](docs/screenshots/postfaecher.png) |
+| ![SMTP-Einlieferung](docs/screenshots/smtp.png) |
 
 | Dunkles Erscheinungsbild | GeoIP-Datenbank wird beim Start geprüft |
 |---|---|
