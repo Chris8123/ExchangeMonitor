@@ -129,8 +129,8 @@ cargo build --release
 ```
 
 Die exe liegt danach in `target\release\exoutlook.exe`. Der GitHub-Workflow
-(`.github/workflows/build.yml`) baut sie bei jedem Push automatisch, führt alle Tests aus,
-prüft die Abhängigkeiten mit `cargo audit` und stellt die exe als Download bereit.
+(`.github/workflows/build.yml`) baut sie bei jedem Push und einmal im Monat automatisch, führt alle Tests aus,
+prüft die Abhängigkeiten mit `cargo audit` und stellt die exe unter *Actions* als Download bereit.
 
 ### Neue Version veröffentlichen
 
@@ -141,5 +141,4 @@ prüft die Abhängigkeiten mit `cargo audit` und stellt die exe als Download ber
 
 [MIT](LICENSE) · Erstellt von Christian Strunk
 
-Ländererkennung: IP-Geolokalisierung von [DB-IP.com](https://db-ip.com) (CC BY 4.0) – die Daten werden zur Laufzeit
-geladen und sind nicht Teil dieses Repositorys. `testdata/test.mmdb` ist eine selbst erzeugte Testdatei.
+Ländererkennung: IP-Geolokalisierung von [DB-IP.com](https://db-ip.com) (CC BY 4.0) – die Datenbank wird beim Build in die exe eingebettet (der GitHub-Workflow lädt dazu jeden Monat die aktuelle) und nur bei veraltetem Stand zur Laufzeit in den Arbeitsspeicher nachgeladen. Sie ist nicht Teil dieses Repositorys; `testdata/test.mmdb` ist eine selbst erzeugte Testdatei.
