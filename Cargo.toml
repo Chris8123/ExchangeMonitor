@@ -1,6 +1,6 @@
 [package]
 name = "exoutlook"
-version = "1.18.0"
+version = "1.18.1"
 license = "MIT"
 description = "Zeigt live die Outlook-, OWA- und Handy-Verbindungen am Exchange-Server (Benutzer, IP, Land, Hinweise)"
 edition = "2024"

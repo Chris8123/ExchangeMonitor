@@ -1063,7 +1063,7 @@ impl App {
                             ui.add(egui::Label::new(v).wrap());
                             ui.end_row();
                         };
-                        zeile(ui, "Version", format!("{} · nur einmal pro Server", env!("CARGO_PKG_VERSION")));
+                        zeile(ui, "Version", env!("CARGO_PKG_VERSION").to_string());
                         zeile(ui, "Einstellungen", einstellungen::Einstellungen::pfad().display().to_string());
                         zeile(ui, "Programm", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
                         zeile(ui, "Gelesene Logordner", format!("{} Ordner, {} Dateien{}", self.dirs.len(), files, if self.pfade_cli { " (Befehlszeile)" } else { "" }));
@@ -1815,7 +1815,8 @@ impl App {
                             .id_salt("alerts")
                             .default_open(true)
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                                // volle Kartenbreite (sonst schrumpft die Liste auf ihren Inhalt)
+                                egui::ScrollArea::vertical().max_height(90.0).auto_shrink([false, true]).show(ui, |ui| {
                                     for a in alerts.iter().take(50) {
                                         let q = self.quittiert.contains(&a.text);
                                         ui.horizontal(|ui| {
