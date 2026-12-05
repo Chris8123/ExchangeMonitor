@@ -92,6 +92,11 @@ Client selbst – bei OWA/Handy aus dem Internet –, gelten also als nicht vert
 | 68 | Quittieren blendet echte Angriffe aus | Info | **Begrenzt**: nur bis zum Neustart; ändert sich der Hinweis (mehr Versuche), erscheint er wieder; quittierte lassen sich jederzeit einblenden |
 | 69 | Ordnerwechsel im laufenden Betrieb (alte und neue Daten gemischt) | Info | **Behoben**: bei Änderung werden Verbindungen, Fehlversuche und SMTP-Daten verworfen und neu eingelesen |
 | 70 | Meldung bei neuem Hinweis | Info | **Geprüft**: nur Taskleisten-Blinken über die Fenster-API, keine Netzwerk- oder Fremdprozesse; nicht in der ersten Einleserunde (sonst bei jedem Start) |
+| 71 | Neue Einstellung `sprache=` in `einstellungen.txt` | Info | **Geprüft**: nur `system`, `de`, `en` werden erkannt, alles andere gilt als „wie Windows“; Test mit unsinnigem Wert |
+| 72 | Übersetzte Texte als Formatvorlage (Format-String-Angriff) | Info | **Geprüft**: beide Sprachfassungen sind feste Texte im Programm (`tf!` nimmt nur Literale an); Daten aus Logs, AD oder DNS sind immer nur Argumente |
+| 73 | Englische Ländernamen aus der GeoIP-Datenbank (Fremddaten) | Niedrig | **Geprüft**: werden wie die deutschen bereinigt (Steuer-/Bidi-Zeichen, Länge); fehlt ein Name, kommt er aus der eingebauten Länderliste |
+| 74 | Fenstertitel ist jetzt sprachunabhängig „Exchange-Monitor“ – den gleichen Titel trägt z. B. ein Explorer-Fenster des gleichnamigen Ordners; der zweite Start fand dann das falsche Fenster und holte nichts nach vorn | Niedrig | **Behoben** (im Test gefunden): alle Fenster mit diesem Titel werden durchsucht, nach vorn geholt wird nur das, dessen Prozess-ID zur anderen Instanz gehört; fremde Fenster werden nie angefasst |
+| 75 | Sprachwechsel ändert die Texte der Hinweise: quittierte erscheinen wieder, neue Meldung möglich | Info | **Bekannt**: sicherer Fall (nichts wird versteckt); in der Anleitung beschrieben |
 | 18 | Renderer verarbeitet ungültige Geometrie (NaN, riesige Koordinaten, falsche Indizes) | Niedrig | **Geprüft**: wird verworfen bzw. auf das Fenster begrenzt, Test vorhanden |
 | 19 | Flut von Fehlanmeldungen mit zufälligen Namen/IPs füllt die Zähler und blendet danach den echten Angreifer aus | Hoch | **Behoben** (im Test gefunden): bei voller Liste werden die unauffälligsten Einträge verdrängt statt neue abgelehnt; getestet mit 200.000 Störeinträgen → Angreifer-IP mit 500 Versuchen wird angezeigt |
 | 20 | CSV-Export: Formel-Injection (z. B. User-Agent `=HYPERLINK(...)` wird in Excel ausgeführt) | Hoch | **Behoben**: Zellen mit `= + - @ \| %` und Tab/CR am Anfang bekommen ein `'` vorangestellt; getestet |
@@ -100,7 +105,7 @@ Client selbst – bei OWA/Handy aus dem Internet –, gelten also als nicht vert
 | 23 | Benutzername aus der ActiveSync-URL (URL-kodiert, z. B. `%E2%80%AE`) | Niedrig | **Behoben**: wird dekodiert und danach bereinigt |
 | 24 | „Ordner öffnen“ startet `explorer.exe` – PATH-Hijacking | Niedrig | **Behoben**: absoluter Pfad `%SystemRoot%\explorer.exe` |
 
-Kein `unsafe` außer den beiden Windows-API-Aufrufen (`SetDefaultDllDirectories`, `MessageBoxW`).
+`unsafe` nur für Windows-API-Aufrufe, gebündelt in `win.rs` (DLL-Suchpfad, Meldungsfenster, SID-Auflösung), `directory.rs` (LDAP), `instanz.rs` (Mutex, Sitzungen, Fenster vorholen) und `sprache.rs` (Anzeigesprache abfragen); alle Puffer mit fester Größe und geprüften Längen.
 
 ## Sicherheitslücke melden
 

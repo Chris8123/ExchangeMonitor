@@ -112,6 +112,7 @@ Suche nach Benutzer, IP oder Rechner.
 ## Einstellungen (Zahnrad oben links)
 
 * **Erscheinungsbild:** wie Windows, hell oder dunkel.
+* **Sprache:** wie Windows, Deutsch oder English (siehe unten).
 * **Logordner** (einer je Zeile) und **Ordner der Nachrichtenverfolgung**; unter jedem steht, ob er vorhanden ist.
   „Standardordner von Exchange einsetzen“ stellt die Voreinstellung wieder her. Änderungen gelten **sofort**
   (alles wird neu eingelesen). Wurden die Ordner per Befehlszeile (`--log-dir`, `--tracking-dir`) angegeben,
@@ -207,6 +208,13 @@ Das Programm läuft auf einem Server nur einmal, auch wenn mehrere Admins per RD
 Voreinstellung „wie Windows“: Das Programm übernimmt *Einstellungen → Personalisierung → Farben →
 Standard-App-Modus* und wechselt sofort mit. Meldet Windows nichts (ältere Server-Versionen), bleibt es hell.
 In den Einstellungen lässt es sich auch fest auf hell oder dunkel stellen.
+
+## Sprache (Deutsch / English)
+
+Voreinstellung „wie Windows“: Ist die Windows-Anzeigesprache des angemeldeten Benutzers Deutsch, erscheint die
+Oberfläche auf Deutsch, sonst auf Englisch. In den Einstellungen lässt sie sich fest auf Deutsch oder English
+stellen; die Umstellung wirkt sofort (auch Hinweise, Ländernamen, Datumsformat und CSV-Spaltenköpfe).
+Gut zu wissen: Quittierte Hinweise erscheinen nach einem Sprachwechsel wieder, weil sich ihr Text ändert.
 
 ## GeoIP (Spalte „Land“)
 

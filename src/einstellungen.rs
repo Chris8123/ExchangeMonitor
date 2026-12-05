@@ -39,6 +39,35 @@ impl Erscheinung {
     }
 }
 
+/// Oberflächensprache
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sprache {
+    /// folgt der Windows-Anzeigesprache
+    #[default]
+    System,
+    Deutsch,
+    Englisch,
+}
+
+impl Sprache {
+    fn wort(self) -> &'static str {
+        match self {
+            Sprache::System => "system",
+            Sprache::Deutsch => "de",
+            Sprache::Englisch => "en",
+        }
+    }
+
+    /// Stellt die Sprache für die ganze Oberfläche ein.
+    pub fn anwenden(self) {
+        crate::sprache::setzen(match self {
+            Sprache::System => !crate::sprache::system_deutsch(),
+            Sprache::Deutsch => false,
+            Sprache::Englisch => true,
+        });
+    }
+}
+
 /// Ab wann ein Hinweis erscheint (je 60 Minuten).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Schwellen {
@@ -146,7 +175,7 @@ impl Ausnahmen {
             match Netz::parse(l) {
                 // Pentest-Fix: zu weite Bereiche (z. B. 0.0.0.0/0) würden alle Hinweise abschalten
                 Some(n) if n.prefix < if n.addr.is_ipv4() { MIN_PREFIX_V4 } else { MIN_PREFIX_V6 } => {
-                    falsch.push(format!("{} (Bereich zu groß)", crate::parse::sanitize(l)))
+                    falsch.push(tf!("{} (Bereich zu groß)", "{} (range too large)", crate::parse::sanitize(l)))
                 }
                 Some(n) if ok.len() < MAX_AUSNAHMEN => ok.push(n),
                 Some(_) => {}
@@ -160,6 +189,7 @@ impl Ausnahmen {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Einstellungen {
     pub erscheinung: Erscheinung,
+    pub sprache: Sprache,
     /// Logordner; leer = Standardordner von Exchange
     pub log_dirs: Vec<PathBuf>,
     /// Ordner der Nachrichtenverfolgung; None = Standard
@@ -174,6 +204,7 @@ impl Default for Einstellungen {
     fn default() -> Self {
         Einstellungen {
             erscheinung: Erscheinung::System,
+            sprache: Sprache::System,
             log_dirs: Vec::new(),
             tracking_dir: None,
             schwellen: Schwellen::default(),
@@ -245,6 +276,13 @@ impl Einstellungen {
                         _ => Erscheinung::System,
                     }
                 }
+                "sprache" => {
+                    e.sprache = match v {
+                        "de" => Sprache::Deutsch,
+                        "en" => Sprache::Englisch,
+                        _ => Sprache::System,
+                    }
+                }
                 "logordner" if e.log_dirs.len() < MAX_ORDNER => e.log_dirs.extend(pfad_ok(v)),
                 "nachrichtenverfolgung" => e.tracking_dir = pfad_ok(v),
                 "schwelle_ips_je_benutzer" => e.schwellen.ips_je_benutzer = zahl().unwrap_or(e.schwellen.ips_je_benutzer),
@@ -271,6 +309,7 @@ impl Einstellungen {
     pub fn als_text(&self) -> String {
         let mut t = String::from("# Exchange-Monitor – Einstellungen (wird vom Programm geschrieben)\r\n");
         t.push_str(&format!("erscheinung={}\r\n", self.erscheinung.wort()));
+        t.push_str(&format!("sprache={}\r\n", self.sprache.wort()));
         for d in &self.log_dirs {
             t.push_str(&format!("logordner={}\r\n", d.display()));
         }
@@ -337,6 +376,7 @@ mod tests {
     fn hin_und_zurueck() {
         let mut e = Einstellungen::default();
         e.erscheinung = Erscheinung::Dunkel;
+        e.sprache = Sprache::Englisch;
         e.log_dirs = vec![PathBuf::from(abs("log/a")), PathBuf::from(abs("log/b"))];
         e.tracking_dir = Some(PathBuf::from(abs("log/trk")));
         e.schwellen.fehler_benutzer = 25;
@@ -353,14 +393,14 @@ mod tests {
     #[test]
     fn unsaubere_datei() {
         let t = format!(
-            "erscheinung=lila\nlogordner=relativ\\pfad\nlogordner={}\nlogordner={}\n\
+            "erscheinung=lila\nsprache=klingonisch\nlogordner=relativ\\pfad\nlogordner={}\nlogordner={}\n\
              schwelle_fehler_ip=0\nschwelle_fehler_benutzer=99999999\nschwelle_ips_je_benutzer=7\n\
              ausnahme_ip=murks\nunbekannt=1\nohne_gleich\nmelden=0\n",
             abs("ok"),
             abs("mit\u{202E}bidi")
         );
         let e = Einstellungen::aus_text(&t);
-        assert_eq!(e.erscheinung, Erscheinung::System);
+        assert_eq!((e.erscheinung, e.sprache), (Erscheinung::System, Sprache::System));
         assert_eq!(e.log_dirs, vec![PathBuf::from(abs("ok"))]);
         assert_eq!(e.schwellen.fehler_ip, crate::model::ALERT_FAILS_IP);
         assert_eq!(e.schwellen.fehler_benutzer, crate::model::ALERT_FAILS_USER);

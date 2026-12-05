@@ -4,6 +4,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod sprache;
 mod directory;
 mod einstellungen;
 mod dns;
@@ -34,6 +36,7 @@ use winit::window::{Window, WindowId};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tail::Tailer;
+use sprache::t;
 
 // Farben wie in den anderen Programmen (sigadmin), im Apple-Stil – hell und dunkel.
 // Das Erscheinungsbild folgt der Windows-Einstellung (Apps: hell/dunkel); es gibt bewusst keinen eigenen Schalter.
@@ -152,10 +155,60 @@ struct Shared {
     geo_popup: Option<(String, bool, bool)>,
     /// Postfachverzeichnis aus dem AD (Name/Typ/Besitzer je Postfach-GUID)
     directory: Option<Arc<directory::Directory>>,
-    /// Status des Verzeichnisses für die Seitenleiste: (kurz, ausführlich für den Tooltip)
-    dir_status: (String, String),
+    /// Stand des Verzeichnisses für Seitenleiste und Einstellungen
+    dir_stand: DirStand,
 }
 
+#[derive(Clone, Default)]
+enum DirStand {
+    #[default]
+    Laden,
+    /// geladen; `fehler`: letzte Erneuerung fehlgeschlagen, es gilt der alte Stand
+    Ok { n: usize, zeit: i64, fehler: Option<String> },
+    Fehler(String),
+}
+
+impl DirStand {
+    /// (kurz für die Seitenleiste, ausführlich für Tooltip und Einstellungen)
+    fn text(&self) -> (String, String) {
+        match self {
+            DirStand::Laden => (
+                t("AD: wird geladen …", "AD: loading …").into(),
+                t("Postfachnamen werden aus dem Active Directory geladen …", "Loading mailbox names from Active Directory …").into(),
+            ),
+            DirStand::Ok { n, zeit, fehler } => {
+                let uhr = local_time(*zeit);
+                let uhr_kurz = uhr.rsplit(' ').next().and_then(|u| u.get(..5)).unwrap_or("");
+                let mut kurz = tf!("AD: {} Postfächer · {}", "AD: {} mailboxes · {}", tausend(*n as u64), uhr_kurz);
+                let mut lang = tf!(
+                    "Postfachnamen: {n} Einträge (inkl. Archive) aus dem Active Directory, Stand {uhr}.\nWird stündlich erneuert.",
+                    "Mailbox names: {n} entries (incl. archives) from Active Directory, as of {uhr}.\nRefreshed hourly."
+                );
+                if let Some(e) = fehler {
+                    kurz.push_str(t(" (alter Stand)", " (old data)"));
+                    lang.push_str(&tf!(
+                        "\nPostfachnamen nicht verfügbar: {e}\nEs wird der Stand vom letzten Abruf gezeigt.",
+                        "\nMailbox names unavailable: {e}\nShowing the data from the last successful load."
+                    ));
+                }
+                (kurz, lang)
+            }
+            DirStand::Fehler(e) => (
+                t("AD: nicht erreichbar", "AD: unreachable").into(),
+                tf!("Postfachnamen nicht verfügbar: {e}", "Mailbox names unavailable: {e}"),
+            ),
+        }
+    }
+}
+
+/// Spaltennamen; die deutschen dienen auch als Schlüssel in spalten.txt
+const HEADERS_EN: [&str; 13] = [
+    "Status", "Type", "User", "IP address", "Computer", "Country", "Last active", "Time", "Client", "Mode", "Protocol", "Requests",
+    "Mailboxes",
+];
+fn kopf(i: usize) -> &'static str {
+    if sprache::en() { HEADERS_EN[i] } else { HEADERS[i] }
+}
 const HEADERS: [&str; 13] = [
     "Status", "Typ", "Benutzer", "IP-Adresse", "Rechner", "Land", "Zuletzt aktiv", "Uhrzeit", "Client", "Modus", "Protokoll", "Anfragen",
     "Postfächer",
@@ -211,17 +264,17 @@ fn spalten_speichern(hidden: &[bool; HEADERS.len()]) {
 /// Kontextmenü der Spaltenköpfe: Spalten ein- und ausblenden. Liefert true bei Änderung.
 fn spalten_menu(ui: &mut egui::Ui, hidden: &mut [bool; HEADERS.len()]) -> bool {
     let mut changed = false;
-    ui.label(RichText::new("Spalten anzeigen").small().strong().color(f().grau));
-    for (i, name) in HEADERS.iter().enumerate() {
+    ui.label(RichText::new(t("Spalten anzeigen", "Show columns")).small().strong().color(f().grau));
+    for (i, name) in (0..HEADERS.len()).map(|i| (i, kopf(i))) {
         let mut an = !hidden[i];
         let letzte = an && hidden.iter().filter(|h| !**h).count() == 1;
-        if ui.add_enabled(!letzte, egui::Checkbox::new(&mut an, *name)).changed() {
+        if ui.add_enabled(!letzte, egui::Checkbox::new(&mut an, name)).changed() {
             hidden[i] = !an;
             changed = true;
         }
     }
     ui.separator();
-    if ui.button("Alle Spalten anzeigen").clicked() {
+    if ui.button(t("Alle Spalten anzeigen", "Show all columns")).clicked() {
         *hidden = [false; HEADERS.len()];
         changed = true;
         ui.close();
@@ -283,6 +336,7 @@ struct App {
 /// Bearbeitungsstand im Einstellungsfenster (erst „Übernehmen“ ändert etwas).
 struct EinstEdit {
     erscheinung: einstellungen::Erscheinung,
+    sprache: einstellungen::Sprache,
     logordner: String,
     tracking: String,
     schwellen: einstellungen::Schwellen,
@@ -297,6 +351,7 @@ impl EinstEdit {
         let zeilen = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
         EinstEdit {
             erscheinung: e.erscheinung,
+            sprache: e.sprache,
             logordner: zeilen(dirs),
             tracking: tracking.display().to_string(),
             schwellen: e.schwellen.clone(),
@@ -581,9 +636,9 @@ fn ago(secs: i64) -> String {
     let s = secs.max(0);
     match s {
         // Sekunden würden ständig weiterzählen und irritieren
-        0..=59 => "vor < 1 min".to_string(),
-        60..=3599 => format!("vor {} min", s / 60),
-        _ => format!("vor {} h {} min", s / 3600, (s % 3600) / 60),
+        0..=59 => t("vor < 1 min", "< 1 min ago").to_string(),
+        60..=3599 => tf!("vor {} min", "{} min ago", s / 60),
+        _ => tf!("vor {} h {} min", "{} h {} min ago", s / 3600, (s % 3600) / 60),
     }
 }
 
@@ -593,9 +648,12 @@ fn local_time(ts: i64) -> String {
     };
     // Lokale Zeitzone inkl. Sommerzeit; falls nicht ermittelbar: UTC
     let off = time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC);
-    utc.to_offset(off)
-        .format(time::macros::format_description!("[day].[month]. [hour]:[minute]:[second]"))
-        .unwrap_or_default()
+    let fmt: &[time::format_description::BorrowedFormatItem] = if sprache::en() {
+        time::macros::format_description!("[day] [month repr:short] [hour]:[minute]:[second]")
+    } else {
+        time::macros::format_description!("[day].[month]. [hour]:[minute]:[second]")
+    };
+    utc.to_offset(off).format(fmt).unwrap_or_default()
 }
 
 impl App {
@@ -613,7 +671,7 @@ impl App {
         let c2 = ctx.clone();
         std::thread::spawn(move || {
             let out = geo::ensure(now(), |reason| {
-                sh.lock().unwrap_or_else(|p| p.into_inner()).geo_popup = Some((format!("{reason}\n\nNeue Datenbank wird von DB-IP.com heruntergeladen …"), false, true));
+                sh.lock().unwrap_or_else(|p| p.into_inner()).geo_popup = Some((tf!("{reason}\n\nNeue Datenbank wird von DB-IP.com heruntergeladen …", "{reason}\n\nDownloading a new database from DB-IP.com …"), false, true));
                 c2.request_repaint();
             });
             let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
@@ -624,30 +682,23 @@ impl App {
             c2.request_repaint();
         });
         // Postfachverzeichnis aus dem AD laden und stündlich erneuern (nur lesen, nur im Speicher)
-        shared.lock().unwrap_or_else(|p| p.into_inner()).dir_status =
-            ("AD: wird geladen …".into(), "Postfachnamen werden aus dem Active Directory geladen …".into());
         let sh = shared.clone();
         let c3 = ctx.clone();
         std::thread::spawn(move || loop {
             let t0 = now();
-            let (dir, status) = match directory::load() {
-                Ok(d) => {
-                    let n = d.by_guid.len();
-                    let kurz = format!("AD: {} Postfächer · {}", tausend(n as u64), local_time(t0).get(7..12).unwrap_or(""));
-                    let lang = format!("Postfachnamen: {n} Einträge (inkl. Archive) aus dem Active Directory, Stand {}.\nWird stündlich erneuert.", local_time(t0));
-                    (Some(Arc::new(d)), (kurz, lang))
-                }
-                Err(e) => (None, ("AD: nicht erreichbar".to_string(), format!("Postfachnamen nicht verfügbar: {e}"))),
-            };
+            let geladen = directory::load();
             {
                 let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
-                // Bei einem Fehler das alte Verzeichnis behalten
-                if dir.is_some() || s.directory.is_none() {
-                    s.directory = dir;
-                    s.dir_status = status;
-                } else {
-                    s.dir_status = (format!("{} (alter Stand)", s.dir_status.0), format!("{}\nEs wird der Stand vom letzten Abruf gezeigt.", status.1));
-                }
+                s.dir_stand = match (geladen, &s.dir_stand) {
+                    (Ok(d), _) => {
+                        let n = d.by_guid.len();
+                        s.directory = Some(Arc::new(d));
+                        DirStand::Ok { n, zeit: t0, fehler: None }
+                    }
+                    // Bei einem Fehler das alte Verzeichnis behalten
+                    (Err(e), DirStand::Ok { n, zeit, .. }) => DirStand::Ok { n: *n, zeit: *zeit, fehler: Some(e) },
+                    (Err(e), _) => DirStand::Fehler(e),
+                };
             }
             c3.request_repaint();
             std::thread::sleep(Duration::from_secs(directory::REFRESH_SECS));
@@ -783,7 +834,7 @@ fn postfaecher<'a>(c: &'a Conn, dir: Option<&directory::Directory>) -> Vec<(&'a 
             // EWS-Zielpostfach nicht im AD: Adresse zeigen (fremd, wenn das AD geladen ist)
             None if m.guid.starts_with("smtp:") => (m, m.guid[5..].to_string(), "", dir.map(|_| false)),
             // nicht im eigenen AD (z. B. andere Gesamtstruktur): als fremd zeigen, GUID gekürzt
-            None if dir.is_some() => (m, format!("unbekannt ({}…)", &m.guid[..8]), "", Some(false)),
+            None if dir.is_some() => (m, tf!("unbekannt ({}…)", "unknown ({}…)", &m.guid[..8]), "", Some(false)),
             None => (m, m.guid.clone(), "", None),
         })
         .collect();
@@ -799,29 +850,36 @@ fn postfach_text(c: &Conn, dir: Option<&directory::Directory>) -> String {
     let liste = postfaecher(c, dir);
     if dir.is_none() {
         let n = liste.len();
-        return if n == 1 { "1 Postfach".into() } else { format!("{n} Postfächer") };
+        return if n == 1 { t("1 Postfach", "1 mailbox").into() } else { tf!("{n} Postfächer", "{n} mailboxes") };
     }
     let fremd: Vec<&str> = liste.iter().filter(|p| p.3 == Some(false)).map(|p| p.1.as_str()).collect();
-    if fremd.is_empty() { "nur eigenes".into() } else { fremd.join(", ") }
+    if fremd.is_empty() { t("nur eigenes", "own only").into() } else { fremd.join(", ") }
 }
 
 /// Tooltip mit allen Postfächern einer Verbindung.
 fn postfach_tipp(c: &Conn, dir: Option<&directory::Directory>, now: i64) -> String {
-    let mut t = String::from(if c.kind == Kind::Ews { "Zielpostfächer (EWS):" } else { "Geöffnete Postfächer (Outlook):" });
+    let mut tip = String::from(if c.kind == Kind::Ews {
+        t("Zielpostfächer (EWS):", "Target mailboxes (EWS):")
+    } else {
+        t("Geöffnete Postfächer (Outlook):", "Opened mailboxes (Outlook):")
+    });
     for (m, name, typ, eigen) in postfaecher(c, dir) {
         let art = match (eigen, typ) {
-            (Some(true), _) => "eigenes".to_string(),
+            (Some(true), _) => t("eigenes", "own").to_string(),
             (_, "") => String::new(),
             (_, t) => t.to_lowercase(),
         };
         let art = if art.is_empty() { String::new() } else { format!(" ({art})") };
-        let anfr = if m.hits == 1 { "1 Anfrage".to_string() } else { format!("{} Anfragen", m.hits) };
-        t.push_str(&format!("\n{name}{art} – {}, {anfr}", ago(now - m.last_seen)));
+        let anfr = if m.hits == 1 { t("1 Anfrage", "1 request").to_string() } else { tf!("{} Anfragen", "{} requests", m.hits) };
+        tip.push_str(&format!("\n{name}{art} – {}, {anfr}", ago(now - m.last_seen)));
     }
     if dir.is_none() {
-        t.push_str("\n\nNamen fehlen: Active Directory nicht erreichbar (siehe Seitenleiste)");
+        tip.push_str(t(
+            "\n\nNamen fehlen: Active Directory nicht erreichbar (siehe Seitenleiste)",
+            "\n\nNames missing: Active Directory unreachable (see sidebar)",
+        ));
     }
-    t
+    tip
 }
 
 /// 76266 -> "76.266"
@@ -830,7 +888,7 @@ fn tausend(n: u64) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
+            out.push(if sprache::en() { ',' } else { '.' });
         }
         out.push(c);
     }
@@ -839,9 +897,9 @@ fn tausend(n: u64) -> String {
 
 fn state_label(st: &State) -> &'static str {
     match st {
-        State::Active => "aktiv",
-        State::Recent => "kürzlich",
-        State::Idle => "inaktiv",
+        State::Active => t("aktiv", "active"),
+        State::Recent => t("kürzlich", "recent"),
+        State::Idle => t("inaktiv", "idle"),
     }
 }
 
@@ -863,14 +921,18 @@ impl App {
         rows.sort_by(|a, b| b.last.cmp(&a.last));
         let summe: u64 = rows.iter().map(|r| r.count).sum();
 
-        let unter = format!("Fehlgeschlagene Anmeldungen je Benutzer und IP · letzte 24 h · {} Versuche", tausend(summe));
-        reiter_kopf(ui, "Fehlanmeldungen", &unter, &mut self.fehler_filter, "Suchen: Benutzer, IP, Rechner");
+        let unter = tf!(
+            "Fehlgeschlagene Anmeldungen je Benutzer und IP · letzte 24 h · {} Versuche",
+            "Failed sign-ins per user and IP · last 24 h · {} attempts",
+            tausend(summe)
+        );
+        reiter_kopf(ui, t("Fehlanmeldungen", "Failed sign-ins"), &unter, &mut self.fehler_filter, t("Suchen: Benutzer, IP, Rechner", "Search: user, IP, computer"));
         let aus = self.einst.ausnahmen.clone();
         let fehler_benutzer = self.einst.schwellen.fehler_benutzer as u64;
         karte(ui, 12, |ui| {
             if rows.is_empty() {
                 ui.add_space(8.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new("Keine Fehlanmeldungen in den letzten 24 Stunden.").color(f().grau)));
+                ui.vertical_centered(|ui| ui.label(RichText::new(t("Keine Fehlanmeldungen in den letzten 24 Stunden.", "No failed sign-ins in the last 24 hours.")).color(f().grau)));
                 ui.add_space(8.0);
                 return;
             }
@@ -894,9 +956,14 @@ impl App {
                     .column(Column::initial(100.0))
                     .column(Column::remainder().at_least(120.0))
                     .header(28.0, |mut h| {
-                        for t in ["Benutzer", "IP-Adresse", "Rechner", "Land", "Typ", "Versuche", "Erstmals", "Zuletzt", "Anmerkung"] {
+                        let kopf = if sprache::en() {
+                            ["User", "IP address", "Computer", "Country", "Type", "Attempts", "First", "Last", "Note"]
+                        } else {
+                            ["Benutzer", "IP-Adresse", "Rechner", "Land", "Typ", "Versuche", "Erstmals", "Zuletzt", "Anmerkung"]
+                        };
+                        for k in kopf {
                             h.col(|ui| {
-                                ui.label(RichText::new(t).color(f().grau));
+                                ui.label(RichText::new(k).color(f().grau));
                             });
                         }
                     })
@@ -908,14 +975,15 @@ impl App {
                             let land = geo.as_deref().and_then(|g| g.country(&r.ip));
                             let fremd = !r.via_app && land.as_ref().is_some_and(|c| !self.allowed.contains(&c.code));
                             let land = match land {
-                                Some(c) => c.name,
-                                None if intern => "intern".into(),
+                                Some(c) => c.name().to_string(),
+                                None if intern => t("intern", "internal").into(),
                                 None => "–".into(),
                             };
-                            let anm = if aus.benutzer(&r.user) || aus.ip(&r.ip) {
-                                "Ausnahme"
+                            let ausnahme = aus.benutzer(&r.user) || aus.ip(&r.ip);
+                            let anm = if ausnahme {
+                                t("Ausnahme", "Exception")
                             } else if r.via_app {
-                                "Outlook-App (Microsoft-Cloud)"
+                                t("Outlook-App (Microsoft-Cloud)", "Outlook app (Microsoft cloud)")
                             } else {
                                 ""
                             };
@@ -939,7 +1007,7 @@ impl App {
                                     if (i == 3 && fremd) || (i == 5 && r.count >= fehler_benutzer) {
                                         t = t.color(f().rot_text);
                                     }
-                                    if i == 8 && anm == "Ausnahme" {
+                                    if i == 8 && ausnahme {
                                         t = t.color(f().grau);
                                     }
                                     ui.add(egui::Label::new(t).truncate().selectable(false));
@@ -959,7 +1027,10 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Fehlversuche von ausgenommenen Benutzern/IPs erscheinen hier, erzeugen aber keine Hinweise. Rot: Land nicht erlaubt bzw. Versuche ab der Hinweis-Schwelle.").size(10.5).color(f().grau));
+        ui.label(RichText::new(t(
+            "Fehlversuche von ausgenommenen Benutzern/IPs erscheinen hier, erzeugen aber keine Hinweise. Rot: Land nicht erlaubt bzw. Versuche ab der Hinweis-Schwelle.",
+            "Failed attempts from excepted users/IPs are listed here but raise no alerts. Red: country not allowed or attempts at or above the alert threshold.",
+        )).size(10.5).color(f().grau));
     }
 
     /// Einstellungen: Erscheinungsbild, Ordner, Hinweis-Schwellen, Ausnahmen, Meldung – und eine
@@ -971,9 +1042,9 @@ impl App {
         let mut uebernehmen = false;
         let (geo_lang, dir_lang, files) = {
             let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            (geo::status_line(s.geo.as_deref(), now()), s.dir_status.1.clone(), s.files)
+            (geo::status_line(s.geo.as_deref(), now()), s.dir_stand.text().1, s.files)
         };
-        egui::Window::new(RichText::new("Einstellungen").size(18.0).strong())
+        egui::Window::new(RichText::new(t("Einstellungen", "Settings")).size(18.0).strong())
             .id(egui::Id::unique("einstellungen"))
             .open(&mut fenster_offen)
             .collapsible(false)
@@ -990,74 +1061,88 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         // Hauptknopf in Akzentfarbe, aber nicht über die ganze Breite (sonst fehlt „Abbrechen“)
-                        let haupt = egui::Button::new(RichText::new("Übernehmen und speichern").color(Color32::WHITE)).fill(f().akzent).stroke(Stroke::NONE);
+                        let haupt = egui::Button::new(RichText::new(t("Übernehmen und speichern", "Apply and save")).color(Color32::WHITE)).fill(f().akzent).stroke(Stroke::NONE);
                         if ui.add_sized([220.0, 32.0], haupt).clicked() {
                             uebernehmen = true;
                         }
-                        if ui.add_sized([110.0, 32.0], egui::Button::new("Abbrechen")).clicked() {
+                        if ui.add_sized([110.0, 32.0], egui::Button::new(t("Abbrechen", "Cancel"))).clicked() {
                             offen = false;
                         }
                     });
                 });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    abschnitt(ui, "ERSCHEINUNGSBILD");
+                    abschnitt(ui, t("ERSCHEINUNGSBILD", "APPEARANCE"));
                     ui.horizontal(|ui| {
                         use einstellungen::Erscheinung::*;
-                        for (w, t) in [(System, "Wie Windows"), (Hell, "Hell"), (Dunkel, "Dunkel")] {
-                            ui.radio_value(&mut ed.erscheinung, w, t);
+                        for (w, text) in [(System, t("Wie Windows", "Like Windows")), (Hell, t("Hell", "Light")), (Dunkel, t("Dunkel", "Dark"))] {
+                            ui.radio_value(&mut ed.erscheinung, w, text);
                         }
                     });
 
-                    abschnitt(ui, "LOGORDNER (EINER JE ZEILE)");
+                    abschnitt(ui, t("SPRACHE", "LANGUAGE"));
+                    ui.horizontal(|ui| {
+                        use einstellungen::Sprache::*;
+                        for (w, text) in [(System, t("Wie Windows", "Like Windows")), (Deutsch, "Deutsch"), (Englisch, "English")] {
+                            ui.radio_value(&mut ed.sprache, w, text);
+                        }
+                    });
+
+                    abschnitt(ui, t("LOGORDNER (EINER JE ZEILE)", "LOG FOLDERS (ONE PER LINE)"));
                     ui.add_enabled_ui(!self.pfade_cli, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut ed.logordner).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                        ui.label(RichText::new("Nachrichtenverfolgung (Reiter SMTP-Einlieferung)").size(12.0).color(f().grau));
+                        ui.label(RichText::new(t("Nachrichtenverfolgung (Reiter SMTP-Einlieferung)", "Message tracking (SMTP submission tab)")).size(12.0).color(f().grau));
                         ui.add(egui::TextEdit::singleline(&mut ed.tracking).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                        if ui.button("Standardordner von Exchange einsetzen").clicked() {
+                        if ui.button(t("Standardordner von Exchange einsetzen", "Use Exchange default folders")).clicked() {
                             ed.logordner = default_dirs().iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
                             ed.tracking = default_tracking_dir().display().to_string();
                         }
                     });
                     if self.pfade_cli {
-                        ui.label(RichText::new("Die Ordner sind per Befehlszeile (--log-dir/--tracking-dir) festgelegt und hier nicht änderbar.").size(12.0).color(f().orange_text));
+                        ui.label(RichText::new(t(
+                            "Die Ordner sind per Befehlszeile (--log-dir/--tracking-dir) festgelegt und hier nicht änderbar.",
+                            "The folders are set on the command line (--log-dir/--tracking-dir) and cannot be changed here.",
+                        )).size(12.0).color(f().orange_text));
                     } else {
                         // Status je Ordner: vorhanden oder nicht
                         for l in ed.logordner.lines().chain(std::iter::once(ed.tracking.as_str())).map(str::trim).filter(|l| !l.is_empty()) {
                             let da = std::path::Path::new(l).is_dir();
-                            let (zeichen, farbe) = if da { ("vorhanden", f().gruen_text) } else { ("nicht gefunden", f().rot_text) };
+                            let (zeichen, farbe) = if da { (t("vorhanden", "found"), f().gruen_text) } else { (t("nicht gefunden", "not found"), f().rot_text) };
                             ui.add(egui::Label::new(RichText::new(format!("{zeichen}:  {l}")).size(11.0).color(farbe)).truncate());
                         }
                     }
 
-                    abschnitt(ui, "HINWEISE AB (JE 60 MINUTEN)");
+                    abschnitt(ui, t("HINWEISE AB (JE 60 MINUTEN)", "ALERT THRESHOLDS (PER 60 MINUTES)"));
                     egui::Grid::new("schwellen").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
                         let zahl = |ui: &mut egui::Ui, text: &str, wert: &mut usize| {
                             ui.label(text);
                             ui.add(egui::DragValue::new(wert).range(einstellungen::SCHWELLE_MIN..=einstellungen::SCHWELLE_MAX));
                             ui.end_row();
                         };
-                        zahl(ui, "Fehlanmeldungen je Benutzer", &mut ed.schwellen.fehler_benutzer);
-                        zahl(ui, "Fehlanmeldungen je IP", &mut ed.schwellen.fehler_ip);
-                        zahl(ui, "verschiedene IPs je Benutzer", &mut ed.schwellen.ips_je_benutzer);
-                        zahl(ui, "Konten je IP mit Outlook-App-Kennung", &mut ed.schwellen.spray_konten);
+                        zahl(ui, t("Fehlanmeldungen je Benutzer", "Failed sign-ins per user"), &mut ed.schwellen.fehler_benutzer);
+                        zahl(ui, t("Fehlanmeldungen je IP", "Failed sign-ins per IP"), &mut ed.schwellen.fehler_ip);
+                        zahl(ui, t("verschiedene IPs je Benutzer", "Different IPs per user"), &mut ed.schwellen.ips_je_benutzer);
+                        zahl(ui, t("Konten je IP mit Outlook-App-Kennung", "Accounts per IP with Outlook app ID"), &mut ed.schwellen.spray_konten);
                     });
-                    if ui.small_button("Voreinstellung").clicked() {
+                    if ui.small_button(t("Voreinstellung", "Defaults")).clicked() {
                         ed.schwellen = einstellungen::Schwellen::default();
                     }
 
-                    abschnitt(ui, "AUSNAHMEN (KEINE HINWEISE)");
+                    abschnitt(ui, t("AUSNAHMEN (KEINE HINWEISE)", "EXCEPTIONS (NO ALERTS)"));
                     ui.columns(2, |c| {
-                        c[0].label(RichText::new("Benutzer, einer je Zeile").size(12.0).color(f().grau));
-                        c[0].add(egui::TextEdit::multiline(&mut ed.benutzer).desired_rows(4).hint_text("z. B. svc-scan").desired_width(f32::INFINITY));
-                        c[1].label(RichText::new("IPs oder Netze, eins je Zeile").size(12.0).color(f().grau));
-                        c[1].add(egui::TextEdit::multiline(&mut ed.netze).desired_rows(4).hint_text("z. B. 203.0.113.10\n192.168.50.0/24").desired_width(f32::INFINITY));
+                        c[0].label(RichText::new(t("Benutzer, einer je Zeile", "Users, one per line")).size(12.0).color(f().grau));
+                        c[0].add(egui::TextEdit::multiline(&mut ed.benutzer).desired_rows(4).hint_text(t("z. B. svc-scan", "e.g. svc-scan")).desired_width(f32::INFINITY));
+                        c[1].label(RichText::new(t("IPs oder Netze, eins je Zeile", "IPs or networks, one per line")).size(12.0).color(f().grau));
+                        c[1].add(egui::TextEdit::multiline(&mut ed.netze).desired_rows(4).hint_text(t("z. B. 203.0.113.10\n192.168.50.0/24", "e.g. 203.0.113.10\n192.168.50.0/24")).desired_width(f32::INFINITY));
                     });
 
-                    abschnitt(ui, "MELDUNG");
-                    ui.checkbox(&mut ed.melden, "Taskleiste blinkt bei neuem Hinweis (wenn das Fenster im Hintergrund ist)");
+                    abschnitt(ui, t("MELDUNG", "NOTIFICATION"));
+                    ui.checkbox(
+                        &mut ed.melden,
+                        t("Taskleiste blinkt bei neuem Hinweis (wenn das Fenster im Hintergrund ist)", "Flash the taskbar on a new alert (when the window is in the background)"),
+                    );
 
-                    abschnitt(ui, "AKTUELLER STAND");
+                    abschnitt(ui, t("AKTUELLER STAND", "CURRENT STATUS"));
                     egui::Grid::new("stand").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                         let zeile = |ui: &mut egui::Ui, k: &str, v: String| {
                             ui.label(RichText::new(k).color(f().grau));
@@ -1065,17 +1150,18 @@ impl App {
                             ui.end_row();
                         };
                         zeile(ui, "Version", env!("CARGO_PKG_VERSION").to_string());
-                        zeile(ui, "Einstellungen", einstellungen::Einstellungen::pfad().display().to_string());
-                        zeile(ui, "Programm", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
-                        zeile(ui, "Gelesene Logordner", format!("{} Ordner, {} Dateien{}", self.dirs.len(), files, if self.pfade_cli { " (Befehlszeile)" } else { "" }));
-                        zeile(ui, "Nachrichtenverfolgung", self.tracking_dir.display().to_string());
+                        zeile(ui, t("Einstellungen", "Settings"), einstellungen::Einstellungen::pfad().display().to_string());
+                        zeile(ui, t("Programm", "Program"), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
+                        let cli = if self.pfade_cli { t(" (Befehlszeile)", " (command line)") } else { "" };
+                        zeile(ui, t("Gelesene Logordner", "Log folders read"), tf!("{} Ordner, {} Dateien{cli}", "{} folders, {} files{cli}", self.dirs.len(), files));
+                        zeile(ui, t("Nachrichtenverfolgung", "Message tracking"), self.tracking_dir.display().to_string());
                         zeile(ui, "Active Directory", dir_lang.replace('\n', " "));
                         zeile(ui, "GeoIP", geo_lang.clone());
                         let mut l: Vec<&String> = self.allowed.iter().collect();
                         l.sort();
-                        zeile(ui, "Erlaubte Länder", l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
-                        let aus: Vec<&str> = HEADERS.iter().enumerate().filter(|(i, _)| self.hidden_cols[*i]).map(|(_, h)| *h).collect();
-                        zeile(ui, "Ausgeblendete Spalten", if aus.is_empty() { "keine".into() } else { aus.join(", ") });
+                        zeile(ui, t("Erlaubte Länder", "Allowed countries"), l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+                        let aus: Vec<&str> = (0..HEADERS.len()).filter(|i| self.hidden_cols[*i]).map(kopf).collect();
+                        zeile(ui, t("Ausgeblendete Spalten", "Hidden columns"), if aus.is_empty() { t("keine", "none").into() } else { aus.join(", ") });
                     });
                 });
             });
@@ -1095,19 +1181,20 @@ impl App {
     fn einstellungen_uebernehmen(&mut self, ctx: &egui::Context, ed: &EinstEdit) -> Result<(), String> {
         let (dirs, falsch) = einstellungen::pfade_aus(&ed.logordner);
         if !falsch.is_empty() {
-            return Err(format!("Ungültiger Ordner (vollständiger Pfad nötig): {}", falsch.join(", ")));
+            return Err(tf!("Ungültiger Ordner (vollständiger Pfad nötig): {}", "Invalid folder (full path required): {}", falsch.join(", ")));
         }
         let tracking = match ed.tracking.trim() {
             "" => default_tracking_dir(),
-            t => einstellungen::pfad_ok(t).ok_or_else(|| format!("Ungültiger Ordner der Nachrichtenverfolgung: {}", parse::sanitize(t)))?,
+            t => einstellungen::pfad_ok(t).ok_or_else(|| tf!("Ungültiger Ordner der Nachrichtenverfolgung: {}", "Invalid message tracking folder: {}", parse::sanitize(t)))?,
         };
         let (netze, falsch) = einstellungen::Ausnahmen::netze_aus(&ed.netze);
         if !falsch.is_empty() {
-            return Err(format!("Ungültige IP bzw. Netz: {}", falsch.join(", ")));
+            return Err(tf!("Ungültige IP bzw. Netz: {}", "Invalid IP or network: {}", falsch.join(", ")));
         }
         let dirs = if dirs.is_empty() { default_dirs() } else { dirs };
         let neu = einstellungen::Einstellungen {
             erscheinung: ed.erscheinung,
+            sprache: ed.sprache,
             // Standardordner nicht festschreiben – sie folgen dann dem Exchange-Installationspfad
             log_dirs: if self.pfade_cli || dirs == default_dirs() { self.einst.log_dirs.clone() } else { dirs.clone() },
             tracking_dir: if self.pfade_cli {
@@ -1121,8 +1208,9 @@ impl App {
             ausnahmen: einstellungen::Ausnahmen { benutzer: einstellungen::Ausnahmen::benutzer_aus(&ed.benutzer), netze },
             melden: ed.melden,
         };
-        neu.speichern().map_err(|e| format!("Speichern fehlgeschlagen ({}): {e}", einstellungen::Einstellungen::pfad().display()))?;
+        neu.speichern().map_err(|e| tf!("Speichern fehlgeschlagen ({}): {e}", "Saving failed ({}): {e}", einstellungen::Einstellungen::pfad().display()))?;
         erscheinung_anwenden(ctx, neu.erscheinung);
+        neu.sprache.anwenden();
         let mut s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         s.einst = neu.clone();
         if !self.pfade_cli && (dirs != self.dirs || tracking != self.tracking_dir) {
@@ -1155,18 +1243,21 @@ impl App {
         }
         rows.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
 
-        let unter = "Geräte und Programme, die per SMTP als interne Absender Mails einliefern · letzte 24 h";
-        reiter_kopf(ui, "SMTP-Einlieferung", unter, &mut self.smtp_filter, "Suchen: IP, Absender, Rechner");
+        let unter = t(
+            "Geräte und Programme, die per SMTP als interne Absender Mails einliefern · letzte 24 h",
+            "Devices and programs submitting mail via SMTP as internal senders · last 24 h",
+        );
+        reiter_kopf(ui, t("SMTP-Einlieferung", "SMTP submission"), unter, &mut self.smtp_filter, t("Suchen: IP, Absender, Rechner", "Search: IP, sender, computer"));
         karte(ui, 12, |ui| {
             if rows.is_empty() {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     let text = if let Some(e) = errors.first() {
-                        format!("Nachrichtenverfolgung nicht lesbar:\n{e}")
+                        tf!("Nachrichtenverfolgung nicht lesbar:\n{e}", "Message tracking not readable:\n{e}")
                     } else if files == 0 {
-                        format!("Keine Nachrichtenverfolgung gefunden in\n{}", self.tracking_dir.display())
+                        tf!("Keine Nachrichtenverfolgung gefunden in\n{}", "No message tracking found in\n{}", self.tracking_dir.display())
                     } else {
-                        "Keine SMTP-Einlieferungen in den letzten 24 Stunden.".to_string()
+                        t("Keine SMTP-Einlieferungen in den letzten 24 Stunden.", "No SMTP submissions in the last 24 hours.").to_string()
                     };
                     ui.label(RichText::new(text).color(f().grau));
                 });
@@ -1195,7 +1286,12 @@ impl App {
                 .column(Column::initial(90.0))
                 .column(Column::remainder().at_least(80.0))
                 .header(28.0, |mut h| {
-                    for t in ["IP-Adresse", "Rechner", "Land", "Absender", "Anmeldung", "Connector", "Mails", "Empfänger", "Zuletzt", "Letzter Betreff"] {
+                    let kopf = if sprache::en() {
+                        ["IP address", "Computer", "Country", "Sender", "Sign-in", "Connector", "Mails", "Recipients", "Last", "Last subject"]
+                    } else {
+                        ["IP-Adresse", "Rechner", "Land", "Absender", "Anmeldung", "Connector", "Mails", "Empfänger", "Zuletzt", "Letzter Betreff"]
+                    };
+                    for t in kopf {
                         h.col(|ui| {
                             ui.label(RichText::new(t).color(f().grau));
                         });
@@ -1206,9 +1302,9 @@ impl App {
                         let r = &rows[row.index()];
                         let host = self.host(&r.ip);
                         let land = match geo.as_deref().and_then(|g| g.country(&r.ip)) {
-                            Some(c) => c.name,
-                            None if intern(&r.ip) => "intern".into(),
-                            None => "extern".into(),
+                            Some(c) => c.name().to_string(),
+                            None if intern(&r.ip) => t("intern", "internal").into(),
+                            None => t("extern", "external").into(),
                         };
                         // Einlieferung als interner Absender von außerhalb des eigenen Netzes: hervorheben
                         let extern_ = !intern(&r.ip);
@@ -1217,7 +1313,7 @@ impl App {
                             if host.is_empty() { "–".into() } else { dns::short(&host).to_string() },
                             land,
                             r.sender.clone(),
-                            if r.authed { "mit Konto".into() } else { "ohne (Relay)".into() },
+                            if r.authed { t("mit Konto", "with account").into() } else { t("ohne (Relay)", "none (relay)").into() },
                             r.connector.clone(),
                             r.mails.to_string(),
                             r.recipients.to_string(),
@@ -1237,20 +1333,26 @@ impl App {
                             });
                             match i {
                                 0 if extern_ => {
-                                    resp.on_hover_text("Einlieferung als interner Absender von einer IP außerhalb des eigenen Netzes");
+                                    resp.on_hover_text(t("Einlieferung als interner Absender von einer IP außerhalb des eigenen Netzes", "Submitted as an internal sender from an IP outside your own network"));
                                 }
                                 1 if !host.is_empty() => {
                                     resp.on_hover_text(&host);
                                 }
                                 4 => {
                                     resp.on_hover_text(if r.authed {
-                                        "Angemeldet bzw. als interner Absender eingeliefert (Nachrichtenverfolgung: Originating)"
+                                        t(
+                                            "Angemeldet bzw. als interner Absender eingeliefert (Nachrichtenverfolgung: Originating)",
+                                            "Authenticated or submitted as an internal sender (message tracking: Originating)",
+                                        )
                                     } else {
-                                        "Ohne Anmeldung aus dem eigenen Netz, mit eigener Absenderdomäne – typisch anonymer Relay-Connector"
+                                        t(
+                                            "Ohne Anmeldung aus dem eigenen Netz, mit eigener Absenderdomäne – typisch anonymer Relay-Connector",
+                                            "No sign-in, from your own network, with your own sender domain – typical anonymous relay connector",
+                                        )
                                     });
                                 }
                                 8 => {
-                                    resp.on_hover_text(format!("erstmals {} · zuletzt {}", local_time(r.first_seen), local_time(r.last_seen)));
+                                    resp.on_hover_text(tf!("erstmals {} · zuletzt {}", "first {} · last {}", local_time(r.first_seen), local_time(r.last_seen)));
                                 }
                                 9 if !r.last_subject.is_empty() => {
                                     resp.on_hover_text(&r.last_subject);
@@ -1263,12 +1365,23 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        let mut info = format!("Quelle: Nachrichtenverfolgung ({files} {})", if files == 1 { "Datei" } else { "Dateien" });
+        let mut info = if files == 1 {
+            t("Quelle: Nachrichtenverfolgung (1 Datei)", "Source: message tracking (1 file)").to_string()
+        } else {
+            tf!("Quelle: Nachrichtenverfolgung ({files} Dateien)", "Source: message tracking ({files} files)")
+        };
         if dir.is_none() {
-            info.push_str(" · ohne AD: Einlieferungen ohne Anmeldung (anonymer Relay) werden nicht gezeigt");
+            info.push_str(t(
+                " · ohne AD: Einlieferungen ohne Anmeldung (anonymer Relay) werden nicht gezeigt",
+                " · without AD: submissions without sign-in (anonymous relay) are not shown",
+            ));
         }
         ui.add(egui::Label::new(RichText::new(info).size(10.5).color(f().grau)).truncate())
-            .on_hover_text(format!("{}\n\nNur Mails, die per SMTP eingeliefert wurden – Internet-Post und Mails aus Outlook erscheinen hier nicht.", self.tracking_dir.display()));
+            .on_hover_text(tf!(
+                "{}\n\nNur Mails, die per SMTP eingeliefert wurden – Internet-Post und Mails aus Outlook erscheinen hier nicht.",
+                "{}\n\nOnly mail submitted via SMTP – internet mail and mail sent from Outlook do not appear here.",
+                self.tracking_dir.display()
+            ));
     }
 
     /// Suche anwenden und nach der gewählten Spalte sortieren. Der Sortierschlüssel wird je Zeile
@@ -1330,10 +1443,17 @@ impl App {
 
     /// Exportiert die aktuell angezeigten Zeilen als CSV in den Dokumente-Ordner.
     fn export(&mut self, rows: &[Conn], alerts: &[Alert], now: i64) {
-        let header = [
-            "Status", "Typ", "Benutzer", "Benutzer (vollständig)", "IP-Adresse", "Rechner", "Land", "Zuletzt aktiv",
-            "Erstmals gesehen", "Client", "Version", "Modus", "Protokoll", "Anfragen", "Hinweis", "Postfächer",
-        ];
+        let header = if sprache::en() {
+            [
+                "Status", "Type", "User", "User (full)", "IP address", "Computer", "Country", "Last active",
+                "First seen", "Client", "Version", "Mode", "Protocol", "Requests", "Alert", "Mailboxes",
+            ]
+        } else {
+            [
+                "Status", "Typ", "Benutzer", "Benutzer (vollständig)", "IP-Adresse", "Rechner", "Land", "Zuletzt aktiv",
+                "Erstmals gesehen", "Client", "Version", "Modus", "Protokoll", "Anfragen", "Hinweis", "Postfächer",
+            ]
+        };
         let dir = self.shared.lock().unwrap_or_else(|p| p.into_inner()).directory.clone();
         let data: Vec<Vec<String>> = rows
             .iter()
@@ -1350,7 +1470,7 @@ impl App {
                     c.user_full.clone(),
                     c.ip.clone(),
                     self.host(&c.ip),
-                    c.country.as_ref().map(|cc| format!("{} {}", cc.code, cc.name)).unwrap_or_else(|| land_text(c)),
+                    c.country.as_ref().map(|cc| format!("{} {}", cc.code, cc.name())).unwrap_or_else(|| land_text(c)),
                     local_time(c.last_seen),
                     local_time(c.first_seen),
                     c.software.clone(),
@@ -1362,7 +1482,7 @@ impl App {
                     postfaecher(c, dir.as_deref())
                         .iter()
                         .map(|(_, n, t, e)| match (e, *t) {
-                            (Some(true), _) => format!("{n} (eigenes)"),
+                            (Some(true), _) => tf!("{n} (eigenes)", "{n} (own)"),
                             (_, "") => n.clone(),
                             (_, t) => format!("{n} ({t})"),
                         })
@@ -1380,10 +1500,10 @@ impl App {
                     .ok()
             })
             .unwrap_or_else(|| now.to_string());
-        let path = export::target_dir().join(format!("Exchange-Verbindungen_{stamp}.csv"));
+        let path = export::target_dir().join(tf!("Exchange-Verbindungen_{stamp}.csv", "Exchange-Connections_{stamp}.csv"));
         self.export_msg = Some(match export::write_new(&path, &export::to_csv(&header, &data)) {
-            Ok(()) => (format!("{} Zeilen exportiert: {}", data.len(), path.display()), Some(path)),
-            Err(e) => (format!("Export fehlgeschlagen: {e}"), None),
+            Ok(()) => (tf!("{} Zeilen exportiert: {}", "{} rows exported: {}", data.len(), path.display()), Some(path)),
+            Err(e) => (tf!("Export fehlgeschlagen: {e}", "Export failed: {e}"), None),
         });
     }
 
@@ -1439,7 +1559,7 @@ impl App {
                         ui.label(RichText::new(&user_full).color(f().grau));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui.button("Schließen").on_hover_text("Esc").clicked() {
+                        if ui.button(t("Schließen", "Close")).on_hover_text("Esc").clicked() {
                             zu = true;
                         }
                     });
@@ -1447,9 +1567,9 @@ impl App {
                 ui.add_space(12.0);
                 // ---------- Kennzahlen ----------
                 ui.columns(3, |c| {
-                    kennzahl(&mut c[0], conns.len(), if conns.len() == 1 { "Verbindung (24 h)" } else { "Verbindungen (24 h)" }, f().akzent);
-                    kennzahl(&mut c[1], fremd, if fremd == 1 { "fremdes Postfach" } else { "fremde Postfächer" }, f().akzent);
-                    kennzahl(&mut c[2], fails, "Fehlanmeldungen (60 min)", if fails > 0 { f().rot_text } else { f().grau });
+                    kennzahl(&mut c[0], conns.len(), if conns.len() == 1 { t("Verbindung (24 h)", "connection (24 h)") } else { t("Verbindungen (24 h)", "connections (24 h)") }, f().akzent);
+                    kennzahl(&mut c[1], fremd, if fremd == 1 { t("fremdes Postfach", "other mailbox") } else { t("fremde Postfächer", "other mailboxes") }, f().akzent);
+                    kennzahl(&mut c[2], fails, t("Fehlanmeldungen (60 min)", "failed sign-ins (60 min)"), if fails > 0 { f().rot_text } else { f().grau });
                 });
                 // ---------- Hinweise (nur wenn vorhanden) ----------
                 if !alerts.is_empty() {
@@ -1469,7 +1589,7 @@ impl App {
                 let hoehe = (ctx.content_rect().height() - 320.0).max(160.0);
                 egui::ScrollArea::vertical().max_height(hoehe).min_scrolled_height(hoehe).auto_shrink([false, true]).show(ui, |ui| {
                     // ---------- Verbindungen: eine Zeile je Gerät ----------
-                    abschnitt(ui, "VERBINDUNGEN");
+                    abschnitt(ui, t("VERBINDUNGEN", "CONNECTIONS"));
                     liste(ui, conns.len(), |ui, i| {
                         let c = &conns[i];
                         let st = self.state(c, now);
@@ -1487,7 +1607,7 @@ impl App {
                             titel.push_str(&format!(" ({})", c.mode));
                         }
                         let host = self.host(&c.ip);
-                        let land = c.country.as_ref().map(|cc| cc.name.clone()).unwrap_or_else(|| land_text(c));
+                        let land = c.country.as_ref().map(|cc| cc.name().to_string()).unwrap_or_else(|| land_text(c));
                         let fremdes_land = !model::via_microsoft_cloud(c) && c.country.as_ref().is_some_and(|cc| !self.allowed.contains(&cc.code));
                         titelzeile(ui, RichText::new(ago(now - c.last_seen)).color(text_farbe), |ui| {
                             dot(ui, farbe, st != State::Idle);
@@ -1503,17 +1623,17 @@ impl App {
                                 ui.label(grau(format!("· {}", dns::short(&host)))).on_hover_text(&host);
                             }
                             ui.label(if fremdes_land { RichText::new(format!("· {land}")).color(f().rot_text).strong() } else { grau(format!("· {land}")) });
-                            ui.label(grau(format!("· seit {}", local_time(c.first_seen))));
-                            ui.label(grau(format!("· {} {}", c.hits, if c.hits == 1 { "Anfrage" } else { "Anfragen" })));
+                            ui.label(grau(tf!("· seit {}", "· since {}", local_time(c.first_seen))));
+                            ui.label(grau(format!("· {} {}", c.hits, if c.hits == 1 { t("Anfrage", "request") } else { t("Anfragen", "requests") })));
                         });
                     });
                     // ---------- Postfächer ----------
                     if !pf.is_empty() {
-                        abschnitt(ui, "GEÖFFNETE POSTFÄCHER (OUTLOOK, EWS)");
+                        abschnitt(ui, t("GEÖFFNETE POSTFÄCHER (OUTLOOK, EWS)", "OPENED MAILBOXES (OUTLOOK, EWS)"));
                         liste(ui, pf.len(), |ui, i| {
                             let (name, typ, mail, eigen, last, hits, ips) = &pf[i];
                             let eigen = *eigen == Some(true);
-                            let art = if eigen { "eigenes Postfach" } else if typ.is_empty() { "fremd" } else { typ };
+                            let art = if eigen { t("eigenes Postfach", "own mailbox") } else if typ.is_empty() { t("fremd", "other") } else { typ };
                             titelzeile(ui, RichText::new(art).color(if eigen { f().grau } else { f().akzent }), |ui| {
                                 ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
                             });
@@ -1521,14 +1641,14 @@ impl App {
                             if !mail.is_empty() {
                                 zeile.push(mail.clone());
                             }
-                            zeile.push(format!("zuletzt {}", ago(now - last)));
-                            zeile.push(format!("{hits} {}", if *hits == 1 { "Anfrage" } else { "Anfragen" }));
-                            zeile.push(format!("von {ips}"));
+                            zeile.push(tf!("zuletzt {}", "last {}", ago(now - last)));
+                            zeile.push(format!("{hits} {}", if *hits == 1 { t("Anfrage", "request") } else { t("Anfragen", "requests") }));
+                            zeile.push(tf!("von {ips}", "from {ips}"));
                             ui.add(egui::Label::new(RichText::new(zeile.join(" · ")).color(f().grau)).wrap());
                         });
                         if dir.is_none() {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("Ohne Verbindung zum Active Directory sind nur die Postfach-GUIDs bekannt.").color(f().grau));
+                            ui.label(RichText::new(t("Ohne Verbindung zum Active Directory sind nur die Postfach-GUIDs bekannt.", "Without a connection to Active Directory only the mailbox GUIDs are known.")).color(f().grau));
                         }
                     }
                 });
@@ -1574,7 +1694,7 @@ impl App {
                 .cloned()
                 .collect();
             let geo_status = (geo::status_kurz(s.geo.as_deref()), geo::status_line(s.geo.as_deref(), now));
-            (rows, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, kacheln, dir, s.dir_status.clone())
+            (rows, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, kacheln, dir, s.dir_stand.text())
         };
         let rows = self.suchen_und_sortieren(rows, now, dir.as_deref());
         // Personen über alle Zugriffsarten (Kurzname) und Verbindungen je Typ
@@ -1598,9 +1718,17 @@ impl App {
                 egui::Panel::bottom("nav_fuss").frame(Frame::new().inner_margin(Margin { top: 10, ..Default::default() })).show(ui, |ui| {
                     // Zusatzansicht bewusst unauffällig als kleiner Link – aber immer sichtbar
                     for (ziel, link, tipp) in [
-                        (Ansicht::Verbindungen, "« Verbindungen", "Zurück zur Hauptansicht"),
-                        (Ansicht::Fehler, "Fehlanmeldungen »", "Alle fehlgeschlagenen Anmeldungen der letzten 24 h je Benutzer und IP"),
-                        (Ansicht::Smtp, "SMTP-Einlieferung »", "Geräte und Programme, die per SMTP Mails einliefern (z. B. Kopierer)"),
+                        (Ansicht::Verbindungen, t("« Verbindungen", "« Connections"), t("Zurück zur Hauptansicht", "Back to the main view")),
+                        (
+                            Ansicht::Fehler,
+                            t("Fehlanmeldungen »", "Failed sign-ins »"),
+                            t("Alle fehlgeschlagenen Anmeldungen der letzten 24 h je Benutzer und IP", "All failed sign-ins of the last 24 h per user and IP"),
+                        ),
+                        (
+                            Ansicht::Smtp,
+                            t("SMTP-Einlieferung »", "SMTP submission »"),
+                            t("Geräte und Programme, die per SMTP Mails einliefern (z. B. Kopierer)", "Devices and programs submitting mail via SMTP (e.g. copiers)"),
+                        ),
                     ] {
                         if ziel != self.ansicht && ui.link(RichText::new(link).size(12.0)).on_hover_text(tipp).clicked() {
                             self.ansicht = ziel;
@@ -1625,41 +1753,46 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Exchange-Monitor").size(22.0).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if zahnrad(ui).on_hover_text("Einstellungen").clicked() {
+                            if zahnrad(ui).on_hover_text(t("Einstellungen", "Settings")).clicked() {
                                 self.einst_edit = Some(EinstEdit::aus(&self.einst, &self.dirs, &self.tracking_dir));
                             }
                         });
                     });
-                    ui.label(RichText::new("Verbindungen live").color(f().grau));
+                    ui.label(RichText::new(t("Verbindungen live", "Live connections")).color(f().grau));
                     ui.add_space(8.0);
 
                     // Filter und Export gelten nur für die Verbindungen
                     if self.ansicht == Ansicht::Verbindungen {
-                        abschnitt(ui, "ANZEIGEN");
+                        abschnitt(ui, t("ANZEIGEN", "SHOW"));
                         // zweispaltig, damit die Leiste auch bei normaler Bildschirmhöhe ohne Scrollen passt
                         egui::Grid::new("typen").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                             ui.checkbox(&mut self.show_outlook, "Outlook");
                             ui.checkbox(&mut self.show_owa, "OWA");
                             ui.end_row();
-                            ui.checkbox(&mut self.show_mobile, "Handy");
-                            ui.checkbox(&mut self.show_ews, "EWS").on_hover_text("Exchange Web Services: Mac-Outlook, Apple Mail, Programme, Skripte.\nNebenzugriffe von Office unter Windows werden nicht als eigene Zeile gezeigt.");
+                            ui.checkbox(&mut self.show_mobile, t("Handy", "Mobile"));
+                            ui.checkbox(&mut self.show_ews, "EWS").on_hover_text(t(
+                                "Exchange Web Services: Mac-Outlook, Apple Mail, Programme, Skripte.\nNebenzugriffe von Office unter Windows werden nicht als eigene Zeile gezeigt.",
+                                "Exchange Web Services: Outlook for Mac, Apple Mail, programs, scripts.\nBackground access by Office on Windows is not shown as a separate row.",
+                            ));
                             ui.end_row();
                         });
 
-                        abschnitt(ui, "AKTIV, WENN ZULETZT VOR");
+                        abschnitt(ui, t("AKTIV, WENN ZULETZT VOR", "ACTIVE IF LAST SEEN WITHIN"));
                         ui.spacing_mut().slider_width = 120.0;
                         ui.label("Outlook / OWA");
                         ui.add(egui::Slider::new(&mut self.active_min, 1..=30).suffix(" min"));
-                        ui.label("Handy");
+                        ui.label(t("Handy", "Mobile"));
                         ui.add(egui::Slider::new(&mut self.mobile_active_min, 5..=120).suffix(" min"));
 
-                        abschnitt(ui, "OPTIONEN");
-                        ui.checkbox(&mut self.hide_system, "Systemzugriffe ausblenden")
-                            .on_hover_text("Exchange-Überwachung (HealthMailbox), Systemkonten, Zugriffe vom Server selbst und Outlook-Einträge anderer Programme");
-                        ui.checkbox(&mut self.show_old, "Ältere anzeigen (bis 24 h)");
+                        abschnitt(ui, t("OPTIONEN", "OPTIONS"));
+                        ui.checkbox(&mut self.hide_system, t("Systemzugriffe ausblenden", "Hide system access")).on_hover_text(t(
+                            "Exchange-Überwachung (HealthMailbox), Systemkonten, Zugriffe vom Server selbst und Outlook-Einträge anderer Programme",
+                            "Exchange monitoring (HealthMailbox), system accounts, access from the server itself and Outlook entries of other programs",
+                        ));
+                        ui.checkbox(&mut self.show_old, t("Ältere anzeigen (bis 24 h)", "Show older (up to 24 h)"));
                         if ui
-                            .button(format!("Erlaubte Länder ({}) …", self.allowed.len()))
-                            .on_hover_text("Anmeldungen aus anderen Ländern erzeugen einen Hinweis")
+                            .button(tf!("Erlaubte Länder ({}) …", "Allowed countries ({}) …", self.allowed.len()))
+                            .on_hover_text(t("Anmeldungen aus anderen Ländern erzeugen einen Hinweis", "Sign-ins from other countries raise an alert"))
                             .clicked()
                         {
                             self.laender_edit = self.allowed.clone();
@@ -1669,18 +1802,18 @@ impl App {
                         }
 
                         ui.add_space(14.0);
-                        if knopf(ui, "CSV exportieren") {
+                        if knopf(ui, t("CSV exportieren", "Export CSV")) {
                             self.export(&rows, &alerts, now);
                         }
                         if let Some((msg, path)) = self.export_msg.clone() {
                             ui.label(RichText::new(msg).small().color(f().grau));
                             ui.horizontal(|ui| {
                                 if let Some(p) = path {
-                                    if ui.small_button("Ordner öffnen").clicked() {
+                                    if ui.small_button(t("Ordner öffnen", "Open folder")).clicked() {
                                         open_in_explorer(&p);
                                     }
                                 }
-                                if ui.small_button("Ausblenden").clicked() {
+                                if ui.small_button(t("Ausblenden", "Dismiss")).clicked() {
                                     self.export_msg = None;
                                 }
                             });
@@ -1696,18 +1829,20 @@ impl App {
             .show(ui, |ui| {
                 // Eine kurze Zeile; Pfade und Hinweise beim Überfahren
                 let dirs: Vec<String> = self.dirs.iter().map(|d| d.display().to_string()).collect();
-                let mut text = format!(
+                let mut text = tf!(
                     "{} Logordner  ·  {} Dateien  ·  {} Zeilen gelesen, {} erkannt",
+                    "{} log folders  ·  {} files  ·  {} lines read, {} recognized",
                     dirs.len(),
                     tausend(files as u64),
                     tausend(stats.lines as u64),
                     tausend(stats.events as u64),
                 );
                 if no_header > 0 {
-                    text.push_str(&format!("  ·  {no_header} ohne Kopfzeile"));
+                    text.push_str(&tf!("  ·  {no_header} ohne Kopfzeile", "  ·  {no_header} without header"));
                 }
-                let tipp = format!(
+                let tipp = tf!(
                     "Gelesene Logordner:\n{}\n\nLogs werden von Exchange verzögert geschrieben.\nSoftware/Version sind Angaben des Clients.",
+                    "Log folders read:\n{}\n\nExchange writes its logs with a delay.\nSoftware/version are reported by the client.",
                     dirs.join("\n")
                 );
                 ui.add(egui::Label::new(RichText::new(text).size(10.5).color(f().grau)).truncate()).on_hover_text(tipp);
@@ -1725,10 +1860,11 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading(RichText::new("Verbindungen").strong());
+                    ui.heading(RichText::new(t("Verbindungen", "Connections")).strong());
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(tf!(
                             "Live aus den Exchange-Logs  ·  letzte Prüfung {}",
+                            "Live from the Exchange logs  ·  last check {}",
                             if last_poll > 0 { local_time(last_poll) } else { "–".into() }
                         ))
                         .color(f().grau),
@@ -1742,7 +1878,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
                             .id(such_id)
-                            .hint_text("Suchen: Benutzer, IP, Rechner oder Postfach (Strg+F)")
+                            .hint_text(t("Suchen: Benutzer, IP, Rechner oder Postfach (Strg+F)", "Search: user, IP, computer or mailbox (Ctrl+F)"))
                             .desired_width(260.0)
                             .margin(Margin::symmetric(10, 6)),
                     );
@@ -1761,21 +1897,26 @@ impl App {
                 let aktuell = [self.show_outlook, self.show_owa, self.show_mobile, self.show_ews];
                 let alle = aktuell.iter().all(|x| *x);
                 let mut neu = None;
-                if kachel(ui, w, active_users.len(), "aktive Benutzer", f().gruen, Some(false), "Klicken: alle Typen anzeigen") && !alle {
+                if kachel(ui, w, active_users.len(), t("aktive Benutzer", "active users"), f().gruen, Some(false), t("Klicken: alle Typen anzeigen", "Click: show all types")) && !alle {
                     neu = Some([true; 4]);
                 }
-                for (i, (n, text)) in [(n_outlook, "Outlook aktiv"), (n_owa, "OWA aktiv"), (n_mobile, "Handy aktiv"), (n_ews, "EWS aktiv")].into_iter().enumerate() {
+                for (i, (n, text)) in [
+                    (n_outlook, t("Outlook aktiv", "Outlook active")),
+                    (n_owa, t("OWA aktiv", "OWA active")),
+                    (n_mobile, t("Handy aktiv", "Mobile active")),
+                    (n_ews, t("EWS aktiv", "EWS active")),
+                ].into_iter().enumerate() {
                     // nur dieser Typ gewählt?
                     let mut einzeln = [false; 4];
                     einzeln[i] = true;
                     let nur = aktuell == einzeln;
-                    let tipp = if nur { "Klicken: wieder alle anzeigen" } else { "Klicken: nur diesen Typ anzeigen" };
+                    let tipp = if nur { t("Klicken: wieder alle anzeigen", "Click: show all again") } else { t("Klicken: nur diesen Typ anzeigen", "Click: show only this type") };
                     if kachel(ui, w, n, text, f().akzent, Some(nur), tipp) {
                         neu = Some(if nur { [true; 4] } else { einzeln });
                     }
                 }
                 let offen = alerts.iter().filter(|a| !self.quittiert.contains(&a.text)).count();
-                kachel(ui, w, offen, "Hinweise", f().rot, None, "");
+                kachel(ui, w, offen, t("Hinweise", "Alerts"), f().rot, None, "");
                 if let Some([o, ow, m, e]) = neu {
                     (self.show_outlook, self.show_owa, self.show_mobile, self.show_ews) = (o, ow, m, e);
                 }
@@ -1789,7 +1930,7 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(format!("Fehler: {e}")).color(f().rot_text));
+                        ui.label(RichText::new(tf!("Fehler: {e}", "Error: {e}")).color(f().rot_text));
                     });
                 ui.add_space(6.0);
             }
@@ -1809,8 +1950,8 @@ impl App {
             let alerts: Vec<model::Alert> = alerts.iter().filter(|a| self.zeige_quittiert || !self.quittiert.contains(&a.text)).cloned().collect();
             if n_quitt > 0 && alerts.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{n_quitt} quittierte Hinweise")).size(12.0).color(f().grau));
-                    if ui.link(RichText::new("einblenden").size(12.0)).clicked() {
+                    ui.label(RichText::new(tf!("{n_quitt} quittierte Hinweise", "{n_quitt} acknowledged alerts")).size(12.0).color(f().grau));
+                    if ui.link(RichText::new(t("einblenden", "show")).size(12.0)).clicked() {
                         self.zeige_quittiert = true;
                     }
                 });
@@ -1824,7 +1965,7 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::CollapsingHeader::new(RichText::new(format!("Hinweise ({})", alerts.len())).color(f().rot_text).strong())
+                        egui::CollapsingHeader::new(RichText::new(tf!("Hinweise ({})", "Alerts ({})", alerts.len())).color(f().rot_text).strong())
                             .id_salt("alerts")
                             .default_open(true)
                             .show(ui, |ui| {
@@ -1833,8 +1974,12 @@ impl App {
                                     for a in alerts.iter().take(50) {
                                         let q = self.quittiert.contains(&a.text);
                                         ui.horizontal(|ui| {
-                                            let knopf = if q { "wieder zeigen" } else { "quittieren" };
-                                            let tipp = if q { "Hinweis wieder normal anzeigen" } else { "Bis zum Neustart ausblenden – erscheint wieder, wenn er sich ändert" };
+                                            let knopf = if q { t("wieder zeigen", "show again") } else { t("quittieren", "acknowledge") };
+                                            let tipp = if q {
+                                                t("Hinweis wieder normal anzeigen", "Show this alert normally again")
+                                            } else {
+                                                t("Bis zum Neustart ausblenden – erscheint wieder, wenn er sich ändert", "Hide until restart – reappears if it changes")
+                                            };
                                             if ui.add(egui::Button::new(RichText::new(knopf).size(11.0)).small()).on_hover_text(tipp).clicked() {
                                                 if q {
                                                     self.quittiert.remove(&a.text);
@@ -1845,15 +1990,19 @@ impl App {
                                             let farbe = if q { f().grau } else { f().rot_text };
                                             let r = ui.add(egui::Label::new(RichText::new(&a.text).color(farbe)).sense(egui::Sense::click()));
                                             if let Some(u) = &a.user {
-                                                if r.on_hover_text("Doppelklick: Details").double_clicked() {
+                                                if r.on_hover_text(t("Doppelklick: Details", "Double-click: details")).double_clicked() {
                                                     self.detail = Some(u.clone());
                                                 }
                                             }
                                         });
                                     }
                                     if n_quitt > 0 {
-                                        let t = if self.zeige_quittiert { "quittierte ausblenden".to_string() } else { format!("{n_quitt} quittierte einblenden") };
-                                        if ui.link(RichText::new(t).size(11.0)).clicked() {
+                                        let text = if self.zeige_quittiert {
+                                            t("quittierte ausblenden", "hide acknowledged").to_string()
+                                        } else {
+                                            tf!("{n_quitt} quittierte einblenden", "show {n_quitt} acknowledged")
+                                        };
+                                        if ui.link(RichText::new(text).size(11.0)).clicked() {
                                             self.zeige_quittiert = !self.zeige_quittiert;
                                         }
                                     }
@@ -1865,7 +2014,7 @@ impl App {
 
             if rows.is_empty() {
                 karte(ui, 24, |ui| {
-                    ui.vertical_centered(|ui| ui.label(RichText::new("Keine Verbindungen im gewählten Zeitraum.").color(f().grau)));
+                    ui.vertical_centered(|ui| ui.label(RichText::new(t("Keine Verbindungen im gewählten Zeitraum.", "No connections in the selected period.")).color(f().grau)));
                 });
                 return;
             }
@@ -1894,11 +2043,11 @@ impl App {
             tb
                 .header(30.0, |mut h| {
                     for &i in &visible {
-                        let t = &HEADERS[i];
+                        let name = kopf(i);
                         h.col(|ui| {
                             let active = self.sort_col == i;
                             let resp = ui.add(
-                                egui::Button::selectable(active, RichText::new(*t).strong().color(if active { f().akzent } else { f().grau })).frame(false),
+                                egui::Button::selectable(active, RichText::new(name).strong().color(if active { f().akzent } else { f().grau })).frame(false),
                             );
                             if active {
                                 // Sortierpfeil zeichnen (unabhängig von Schriftarten)
@@ -1911,7 +2060,7 @@ impl App {
                                     egui::Stroke::NONE,
                                 ));
                             }
-                            let resp = resp.on_hover_text("Klicken zum Sortieren · Rechtsklick: Spalten auswählen");
+                            let resp = resp.on_hover_text(t("Klicken zum Sortieren · Rechtsklick: Spalten auswählen", "Click to sort · right-click: choose columns"));
                             // Menü bleibt offen, bis man daneben klickt (mehrere Spalten nacheinander)
                             egui::Popup::context_menu(&resp)
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1939,9 +2088,9 @@ impl App {
                         let st = self.state(c, now);
                         let ungerade = row.index() % 2 == 1;
                         let (bg, color, label) = match st {
-                            State::Active => (Some(active_bg), green, "aktiv"),
-                            State::Recent => (Some(recent_bg), amber, "kürzlich"),
-                            State::Idle => (ungerade.then_some(streifen), grey, "inaktiv"),
+                            State::Active => (Some(active_bg), green, t("aktiv", "active")),
+                            State::Recent => (Some(recent_bg), amber, t("kürzlich", "recent")),
+                            State::Idle => (ungerade.then_some(streifen), grey, t("inaktiv", "idle")),
                         };
                         // Punkt in Signalfarbe, Beschriftung in der dunkleren Textvariante (Kontrast)
                         let text_color = match st {
@@ -2013,11 +2162,11 @@ impl App {
                                     .filter(|a| a.user.as_deref() == Some(c.user.to_lowercase().as_str()))
                                     .map(|a| a.text.as_str())
                                     .collect();
-                                let mut tip = format!("{}\nerstmals gesehen: {}", c.user_full, local_time(c.first_seen));
+                                let mut tip = tf!("{}\nerstmals gesehen: {}", "{}\nfirst seen: {}", c.user_full, local_time(c.first_seen));
                                 for h in hints {
-                                    tip.push_str(&format!("\nHinweis: {h}"));
+                                    tip.push_str(&tf!("\nHinweis: {h}", "\nAlert: {h}"));
                                 }
-                                resp.on_hover_text(tip + "\nDoppelklick: Details");
+                                resp.on_hover_text(tip + t("\nDoppelklick: Details", "\nDouble-click: details"));
                             } else if i == 3 && !host.is_empty() {
                                 resp.on_hover_text(&host);
                             } else if i == 11 && !c.mailboxes.is_empty() {
@@ -2028,13 +2177,13 @@ impl App {
                             } else if i == 4 {
                                 if let Some(cc) = &c.country {
                                     let note = if cloud {
-                                        " – Microsoft-Cloud (Outlook-App), nicht der Standort des Benutzers"
+                                        t(" – Microsoft-Cloud (Outlook-App), nicht der Standort des Benutzers", " – Microsoft cloud (Outlook app), not the user's location")
                                     } else if foreign {
-                                        " – nicht in der Liste erlaubter Länder"
+                                        t(" – nicht in der Liste erlaubter Länder", " – not in the list of allowed countries")
                                     } else {
                                         ""
                                     };
-                                    resp.on_hover_text(format!("{} ({}){note}", cc.name, cc.code));
+                                    resp.on_hover_text(format!("{} ({}){note}", cc.name(), cc.code));
                                 }
                             }
                         }
@@ -2072,7 +2221,7 @@ impl App {
         }
         let mut open = true;
         let mut speichern = false;
-        egui::Window::new("Erlaubte Länder")
+        egui::Window::new(t("Erlaubte Länder", "Allowed countries"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -2080,37 +2229,42 @@ impl App {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
-                ui.label(RichText::new("Anmeldungen aus nicht angehakten Ländern erzeugen einen Hinweis.").color(f().grau));
+                ui.label(RichText::new(t("Anmeldungen aus nicht angehakten Ländern erzeugen einen Hinweis.", "Sign-ins from unchecked countries raise an alert.")).color(f().grau));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.laender_suche)
-                        .hint_text("Land oder Code suchen")
+                        .hint_text(t("Land oder Code suchen", "Search country or code"))
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
                     if ui.small_button("DACH + Benelux").clicked() {
                         self.laender_edit = geo::default_allowed();
                     }
-                    if ui.small_button("Keine").clicked() {
+                    if ui.small_button(t("Keine", "None")).clicked() {
                         self.laender_edit.clear();
                     }
-                    ui.label(RichText::new(format!("{} ausgewählt", self.laender_edit.len())).color(f().grau).small());
+                    ui.label(RichText::new(tf!("{} ausgewählt", "{} selected", self.laender_edit.len())).color(f().grau).small());
                 });
                 ui.separator();
                 let q = self.laender_suche.to_lowercase();
                 egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
                     // Angehakte zuerst, dann alphabetisch
-                    let mut liste: Vec<&(&str, &str)> = laender::LAENDER
+                    // Name in der Oberflächensprache; gesucht wird in beiden
+                    let mut liste: Vec<(&str, &str)> = laender::LAENDER
                         .iter()
-                        .filter(|(c, n)| q.is_empty() || n.to_lowercase().contains(&q) || c.to_lowercase() == q)
+                        .filter(|(c, de, en)| q.is_empty() || de.to_lowercase().contains(&q) || en.to_lowercase().contains(&q) || c.to_lowercase() == q)
+                        .map(|(c, ..)| (*c, laender::name(c)))
                         .collect();
+                    if sprache::en() {
+                        liste.sort_by_key(|(_, n)| n.to_lowercase());
+                    }
                     liste.sort_by_key(|(c, _)| !self.allowed.contains(*c)); // Reihenfolge springt beim Anhaken nicht
                     for (code, name) in liste {
-                        let mut an = self.laender_edit.contains(*code);
+                        let mut an = self.laender_edit.contains(code);
                         if ui.checkbox(&mut an, format!("{code}   {name}")).changed() {
                             if an {
                                 self.laender_edit.insert(code.to_string());
                             } else {
-                                self.laender_edit.remove(*code);
+                                self.laender_edit.remove(code);
                             }
                         }
                     }
@@ -2119,7 +2273,7 @@ impl App {
                 if let Some((m, err)) = &self.laender_msg {
                     ui.label(RichText::new(m).color(if *err { f().rot } else { f().grau }).small());
                 }
-                if knopf(ui, "Übernehmen und speichern") {
+                if knopf(ui, t("Übernehmen und speichern", "Apply and save")) {
                     speichern = true;
                 }
             });
@@ -2132,7 +2286,7 @@ impl App {
                     self.laender_open = false;
                 }
                 Err(e) => {
-                    self.laender_msg = Some((format!("Speichern fehlgeschlagen ({}): {e}", path.display()), true));
+                    self.laender_msg = Some((tf!("Speichern fehlgeschlagen ({}): {e}", "Saving failed ({}): {e}", path.display()), true));
                 }
             }
         }
@@ -2146,7 +2300,7 @@ impl App {
         let popup = self.shared.lock().unwrap_or_else(|p| p.into_inner()).geo_popup.clone();
         let Some((msg, error, busy)) = popup else { return };
         let mut close = false;
-        egui::Window::new("GeoIP-Datenbank")
+        egui::Window::new(t("GeoIP-Datenbank", "GeoIP database"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -2155,7 +2309,7 @@ impl App {
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.strong("Bitte warten …");
+                        ui.strong(t("Bitte warten …", "Please wait …"));
                     });
                 }
                 let col = if error { f().rot_text } else { ui.visuals().text_color() };
@@ -2244,8 +2398,8 @@ fn land_text(c: &Conn) -> String {
     match &c.country {
         Some(cc) => cc.code.clone(),
         None => match c.ip.parse::<std::net::IpAddr>() {
-            Ok(ip) if dns::is_internal(&ip) => "intern".into(),
-            Ok(ip) if ip.is_loopback() => "lokal".into(),
+            Ok(ip) if dns::is_internal(&ip) => t("intern", "internal").into(),
+            Ok(ip) if ip.is_loopback() => t("lokal", "local").into(),
             _ => String::new(),
         },
     }
@@ -2314,15 +2468,16 @@ fn parse_args() -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
         match a.to_str() {
             Some("--log-dir") => match args.next() {
                 Some(p) => dirs.push(PathBuf::from(p)),
-                None => return Err("--log-dir benötigt einen Pfad".into()),
+                None => return Err(t("--log-dir benötigt einen Pfad", "--log-dir needs a path").into()),
             },
             Some("--tracking-dir") => match args.next() {
                 Some(p) => tracking = Some(PathBuf::from(p)),
-                None => return Err("--tracking-dir benötigt einen Pfad".into()),
+                None => return Err(t("--tracking-dir benötigt einen Pfad", "--tracking-dir needs a path").into()),
             },
             _ => {
-                return Err(format!(
+                return Err(tf!(
                     "Unbekannter Parameter: {}\n\nAufruf: exoutlook.exe [--log-dir <Pfad>]... [--tracking-dir <Pfad>]\nStandard: %ExchangeInstallPath%\\Logging\\HttpProxy\\Mapi, MapiHttp\\Mailbox, RPC Client Access, HttpProxy\\Owa, HttpProxy\\Eas",
+                    "Unknown parameter: {}\n\nUsage: exoutlook.exe [--log-dir <path>]... [--tracking-dir <path>]\nDefault: %ExchangeInstallPath%\\Logging\\HttpProxy\\Mapi, MapiHttp\\Mailbox, RPC Client Access, HttpProxy\\Owa, HttpProxy\\Eas",
                     a.to_string_lossy()
                 ))
             }
@@ -2455,11 +2610,13 @@ impl ApplicationHandler for Runner {
 }
 
 /// Fenstertitel; auch zum Wiederfinden des Fensters beim zweiten Start
-const FENSTERTITEL: &str = "Exchange-Monitor – Verbindungen live";
+const FENSTERTITEL: &str = "Exchange-Monitor";
 
 fn main() {
     #[cfg(windows)]
     win::harden_dll_search();
+    let einst = einstellungen::Einstellungen::laden();
+    einst.sprache.anwenden();
 
     // Nur einmal pro Server (über alle RDP-Sitzungen)
     #[cfg(windows)]
@@ -2483,12 +2640,11 @@ fn main() {
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(e) => {
-            fail(&format!("Fenster konnte nicht erstellt werden:\n{e}"));
+            fail(&tf!("Fenster konnte nicht erstellt werden:\n{e}", "Could not create the window:\n{e}"));
             std::process::exit(1);
         }
     };
     // Pfade: Befehlszeile vor gespeicherten Einstellungen vor Exchange-Standard
-    let einst = einstellungen::Einstellungen::laden();
     let pfade_cli = !cli_dirs.is_empty() || cli_tracking.is_some();
     let dirs = if !cli_dirs.is_empty() {
         cli_dirs
@@ -2513,7 +2669,7 @@ fn main() {
     };
     let res = event_loop.run_app(&mut runner);
     if let Some(e) = runner.error.or(res.err().map(|e| e.to_string())) {
-        fail(&format!("Fenster konnte nicht erstellt werden:\n{e}"));
+        fail(&tf!("Fenster konnte nicht erstellt werden:\n{e}", "Could not create the window:\n{e}"));
         std::process::exit(1);
     }
 }

@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "exoutlook"
-version = "1.18.2"
+version = "1.19.0"
 dependencies = [
  "dns-lookup",
  "egui",

@@ -396,13 +396,13 @@ pub fn alerts(
             continue;
         }
         if let Some(cc) = c.country.as_ref().filter(|cc| !allowed.contains(&cc.code)) {
-            let e = foreign.entry((c.user.to_lowercase(), cc.code.clone())).or_insert_with(|| (cc.name.clone(), Vec::new()));
+            let e = foreign.entry((c.user.to_lowercase(), cc.code.clone())).or_insert_with(|| (cc.name().to_string(), Vec::new()));
             e.1.push(&c.ip);
         }
     }
     for ((user, code), (name, ips)) in foreign {
         out.push(Alert {
-            text: format!("{user}: Anmeldung aus {name} ({code}) – IP {}", ips.join(", ")),
+            text: tf!("{user}: Anmeldung aus {name} ({code}) – IP {}", "{user}: sign-in from {name} ({code}) – IP {}", ips.join(", ")),
             user: Some(user),
             count: 1_000_000, // Auslandsanmeldungen zuerst
         });
@@ -419,7 +419,7 @@ pub fn alerts(
     }
     for ((user, tool), ips) in skripte {
         out.push(Alert {
-            text: format!("{user}: EWS-Zugriff per Skript ({tool}) – IP {}", ips.join(", ")),
+            text: tf!("{user}: EWS-Zugriff per Skript ({tool}) – IP {}", "{user}: EWS access by script ({tool}) – IP {}", ips.join(", ")),
             user: Some(user),
             count: 500_000, // nach den Auslandsanmeldungen
         });
@@ -433,23 +433,27 @@ pub fn alerts(
     for (user, set) in ips {
         if set.len() >= schwellen.ips_je_benutzer {
             out.push(Alert {
-                text: format!("{user}: {} verschiedene IP-Adressen in 60 min", set.len()),
+                text: tf!("{user}: {} verschiedene IP-Adressen in 60 min", "{user}: {} different IP addresses in 60 min", set.len()),
                 user: Some(user),
                 count: set.len(),
             });
         }
     }
-    let more = |n: usize| if n >= MAX_FAIL_PER_KEY { format!("mind. {n}") } else { n.to_string() };
+    let more = |n: usize| if n >= MAX_FAIL_PER_KEY { tf!("mind. {n}", "at least {n}") } else { n.to_string() };
     for (user, v) in &fails.by_user {
         if v.len() >= schwellen.fehler_benutzer {
             let app = fails.by_user_app.get(user).map_or(0, Vec::len);
             let zusatz = match app {
                 0 => String::new(),
-                n if n == v.len() => " über die Outlook-App (Microsoft-Cloud) – oft ein altes Passwort in der App".to_string(),
-                n => format!(", davon {} über die Outlook-App", more(n)),
+                n if n == v.len() => crate::sprache::t(
+                    " über die Outlook-App (Microsoft-Cloud) – oft ein altes Passwort in der App",
+                    " via the Outlook app (Microsoft cloud) – often an old password in the app",
+                )
+                .to_string(),
+                n => tf!(", davon {} über die Outlook-App", ", {} of them via the Outlook app", more(n)),
             };
             out.push(Alert {
-                text: format!("{user}: {} fehlgeschlagene Anmeldungen in 60 min{zusatz}", more(v.len())),
+                text: tf!("{user}: {} fehlgeschlagene Anmeldungen in 60 min{zusatz}", "{user}: {} failed sign-ins in 60 min{zusatz}", more(v.len())),
                 user: Some(user.clone()),
                 count: v.len(),
             });
@@ -457,9 +461,9 @@ pub fn alerts(
     }
     for (ip, v) in &fails.by_ip {
         if v.len() >= schwellen.fehler_ip {
-            let land = geo.and_then(|g| g.country(ip)).map(|c| format!(" aus {} ({})", c.name, c.code)).unwrap_or_default();
+            let land = geo.and_then(|g| g.country(ip)).map(|c| tf!(" aus {} ({})", " from {} ({})", c.name(), c.code)).unwrap_or_default();
             out.push(Alert {
-                text: format!("IP {ip}{land}: {} fehlgeschlagene Anmeldungen in 60 min", more(v.len())),
+                text: tf!("IP {ip}{land}: {} fehlgeschlagene Anmeldungen in 60 min", "IP {ip}{land}: {} failed sign-ins in 60 min", more(v.len())),
                 user: None,
                 count: v.len(),
             });
@@ -470,10 +474,11 @@ pub fn alerts(
     for (ip, v) in &fails.by_ip_app {
         let konten: HashSet<&str> = v.iter().map(|(_, u)| u.as_str()).collect();
         if konten.len() >= schwellen.spray_konten && v.len() >= schwellen.fehler_ip {
-            let land = geo.and_then(|g| g.country(ip)).map(|c| format!(" aus {} ({})", c.name, c.code)).unwrap_or_default();
+            let land = geo.and_then(|g| g.country(ip)).map(|c| tf!(" aus {} ({})", " from {} ({})", c.name(), c.code)).unwrap_or_default();
             out.push(Alert {
-                text: format!(
+                text: tf!(
                     "IP {ip}{land}: {} fehlgeschlagene Anmeldungen auf {} Konten mit Outlook-App-Kennung – möglicherweise vorgetäuscht",
+                    "IP {ip}{land}: {} failed sign-ins on {} accounts with Outlook app ID – possibly spoofed",
                     more(v.len()),
                     konten.len()
                 ),

@@ -80,7 +80,7 @@ impl Tailer {
 
 fn describe(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
-        "Zugriff verweigert – Tool als Administrator starten".into()
+        crate::sprache::t("Zugriff verweigert – Tool als Administrator starten", "Access denied – run the tool as administrator").into()
     } else {
         e.to_string()
     }

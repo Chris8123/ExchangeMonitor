@@ -24,7 +24,7 @@ impl Kind {
         match self {
             Kind::Outlook => "Outlook",
             Kind::Owa => "OWA",
-            Kind::Mobile => "Handy",
+            Kind::Mobile => crate::sprache::t("Handy", "Mobile"),
             Kind::Ews => "EWS",
         }
     }

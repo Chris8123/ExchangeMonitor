@@ -28,7 +28,7 @@ pub struct MbInfo {
 impl MbInfo {
     pub fn typ_text(&self) -> &'static str {
         if self.archive {
-            return "Archiv";
+            return crate::sprache::t("Archiv", "Archive");
         }
         typ_text(self.typ)
     }
@@ -40,21 +40,22 @@ impl MbInfo {
 
     /// Anzeigename, bei Archiven mit Zusatz
     pub fn label(&self) -> String {
-        if self.archive { format!("Archiv {}", self.name) } else { self.name.clone() }
+        if self.archive { tf!("Archiv {}", "Archive {}", self.name) } else { self.name.clone() }
     }
 }
 
 /// Lesbarer Postfachtyp aus msExchRecipientTypeDetails.
 pub fn typ_text(t: u64) -> &'static str {
+    use crate::sprache::t as tr;
     match t {
-        1 => "Benutzer",
-        2 => "Verknüpft",
-        4 => "Freigegeben",
-        16 | 8_589_934_592 => "Raum",
-        32 => "Ressource",
-        68_719_476_736 => "Öffentliche Ordner",
+        1 => tr("Benutzer", "User"),
+        2 => tr("Verknüpft", "Linked"),
+        4 => tr("Freigegeben", "Shared"),
+        16 | 8_589_934_592 => tr("Raum", "Room"),
+        32 => tr("Ressource", "Equipment"),
+        68_719_476_736 => tr("Öffentliche Ordner", "Public folders"),
         8_388_608 | 536_870_912 | 549_755_813_888 => "System",
-        _ => "Postfach",
+        _ => tr("Postfach", "Mailbox"),
     }
 }
 
@@ -177,7 +178,7 @@ pub fn load() -> Result<Directory, String> {
         }
         return Ok(dir);
     }
-    Err("Active Directory nur unter Windows verfügbar".into())
+    Err(crate::sprache::t("Active Directory nur unter Windows verfügbar", "Active Directory is only available on Windows").into())
 }
 
 #[cfg(windows)]
@@ -249,7 +250,7 @@ mod win {
     }
 
     fn err(what: &str, rc: u32) -> String {
-        format!("AD-Abfrage fehlgeschlagen ({what}, LDAP-Fehler {rc})")
+        tf!("AD-Abfrage fehlgeschlagen ({what}, LDAP-Fehler {rc})", "AD query failed ({what}, LDAP error {rc})")
     }
 
     pub fn load() -> Result<Directory, String> {
@@ -257,7 +258,7 @@ mod win {
             // Ohne Servernamen: Domänencontroller der eigenen Domäne (wie "serverless binding")
             let raw = ldap_initW(std::ptr::null(), LDAP_PORT);
             if raw.is_null() {
-                return Err(err("Verbindung", LdapGetLastError()));
+                return Err(err(crate::sprache::t("Verbindung", "connection"), LdapGetLastError()));
             }
             let ld = Ld(raw);
             let v3: u32 = 3;
@@ -272,11 +273,11 @@ mod win {
             let mut tv = LDAP_TIMEVAL { tv_sec: TIMEOUT_SECS, tv_usec: 0 };
             let rc = ldap_connect(ld.0, &mut tv);
             if rc != 0 {
-                return Err(err("Verbindung zum Domänencontroller", rc));
+                return Err(err(crate::sprache::t("Verbindung zum Domänencontroller", "connection to domain controller"), rc));
             }
             let rc = ldap_bind_sW(ld.0, std::ptr::null(), std::ptr::null(), AUTH_NEGOTIATE);
             if rc != 0 {
-                return Err(err("Anmeldung", rc));
+                return Err(err(crate::sprache::t("Anmeldung", "bind"), rc));
             }
 
             // Basis der Suche: Standard-Namenskontext der Domäne (RootDSE)
@@ -294,7 +295,7 @@ mod win {
             let base = if e.is_null() { String::new() } else { strings(ld.0, e, &dnc) };
             ldap_msgfree(res);
             if base.is_empty() {
-                return Err("AD-Abfrage fehlgeschlagen (kein Namenskontext)".into());
+                return Err(crate::sprache::t("AD-Abfrage fehlgeschlagen (kein Namenskontext)", "AD query failed (no naming context)").into());
             }
 
             let names = ["displayName", "mail", "msExchRecipientTypeDetails", "msExchMailboxGuid", "msExchArchiveGUID", "msExchMasterAccountSid", "objectSid"];
@@ -305,7 +306,7 @@ mod win {
             let wbase = w(&base);
             let search = ldap_search_init_pageW(ld.0, wbase.as_ptr(), LDAP_SCOPE_SUBTREE, filter.as_ptr(), attrs.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut(), TIMEOUT_SECS as u32, 0, std::ptr::null_mut());
             if search == 0 {
-                return Err(err("Suche", LdapGetLastError()));
+                return Err(err(crate::sprache::t("Suche", "search"), LdapGetLastError()));
             }
 
             let mut dir = Directory::default();
@@ -339,7 +340,7 @@ mod win {
                     break;
                 }
                 if rc != 0 {
-                    fehler = Some(err("Seitenabruf", rc));
+                    fehler = Some(err(crate::sprache::t("Seitenabruf", "paging"), rc));
                     break;
                 }
             }

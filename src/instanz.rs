@@ -7,7 +7,7 @@ use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSEnumera
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use crate::win::w;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowExW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 /// Fester Name; "Global\" = für den ganzen Server. Im globalen Namensraum dürfen nur Konten mit
@@ -49,18 +49,26 @@ pub fn pruefen(fenstertitel: &str) -> Ergebnis {
             if fenster_vorholen(fenstertitel, a.pid) {
                 Ergebnis::Vorgeholt
             } else {
-                Ergebnis::Laeuft("Der Exchange-Monitor läuft bereits in dieser Sitzung.".into())
+                Ergebnis::Laeuft(crate::sprache::t("Der Exchange-Monitor läuft bereits in dieser Sitzung.", "Exchange Monitor is already running in this session.").into())
             }
         }
         Some(a) => {
-            let wer = if a.user.is_empty() { String::new() } else { format!(" (angemeldet: {})", a.user) };
-            Ergebnis::Laeuft(format!(
+            let wer = if a.user.is_empty() { String::new() } else { tf!(" (angemeldet: {})", " (signed in: {})", a.user) };
+            Ergebnis::Laeuft(tf!(
                 "Der Exchange-Monitor läuft auf diesem Server bereits in einer anderen Sitzung{wer}, Sitzung {}.\n\n\
                  Er darf nur einmal pro Server gestartet werden. Bitte dort verwenden oder dort schließen.",
+                "Exchange Monitor is already running on this server in another session{wer}, session {}.\n\n\
+                 It may only run once per server. Please use it there or close it there.",
                 a.session
             ))
         }
-        None => Ergebnis::Laeuft("Der Exchange-Monitor läuft auf diesem Server bereits.\n\nEr darf nur einmal pro Server gestartet werden.".into()),
+        None => Ergebnis::Laeuft(
+            crate::sprache::t(
+                "Der Exchange-Monitor läuft auf diesem Server bereits.\n\nEr darf nur einmal pro Server gestartet werden.",
+                "Exchange Monitor is already running on this server.\n\nIt may only run once per server.",
+            )
+            .into(),
+        ),
     }
 }
 
@@ -102,13 +110,24 @@ unsafe fn wstr(p: *const u16, max: usize) -> String {
 /// Holt das Fenster der anderen Instanz nach vorn – nur wenn es wirklich zu deren Prozess gehört.
 fn fenster_vorholen(titel: &str, pid: u32) -> bool {
     let t = w(titel);
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), t.as_ptr()) };
-    if hwnd.is_null() {
-        return false;
+    // Pentest-Fix: Der Titel „Exchange-Monitor“ kann auch ein fremdes Fenster tragen (z. B. ein
+    // Explorer-Fenster des gleichnamigen Ordners). Darum alle Fenster mit diesem Titel prüfen und
+    // nur das nehmen, das zum Prozess der anderen Instanz gehört (max. 64 Versuche).
+    let mut hwnd = std::ptr::null_mut();
+    for _ in 0..64 {
+        hwnd = unsafe { FindWindowExW(std::ptr::null_mut(), hwnd, std::ptr::null(), t.as_ptr()) };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut besitzer = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut besitzer) };
+        if besitzer == pid {
+            break;
+        }
     }
     let mut besitzer = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut besitzer) };
-    if besitzer != pid {
+    if hwnd.is_null() || besitzer != pid {
         return false;
     }
     unsafe {
