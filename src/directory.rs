@@ -184,8 +184,8 @@ pub fn load() -> Result<Directory, String> {
 mod win {
     use super::{aufnehmen, Directory, Roh, MAX_MAILBOXES};
     use std::collections::HashMap;
+    use crate::win::w;
     use windows_sys::Win32::Networking::Ldap::*;
-    use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
 
     /// LDAP_AUTH_NEGOTIATE (Kerberos/NTLM mit dem angemeldeten Konto)
     const AUTH_NEGOTIATE: u32 = 0x0486;
@@ -194,10 +194,6 @@ mod win {
     const OPT_ON: *const core::ffi::c_void = 1 as *const _;
     const LDAP_PORT: u32 = 389;
     const TIMEOUT_SECS: i32 = 30;
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     /// Verbindung, wird beim Verlassen immer getrennt
     struct Ld(*mut LDAP);
@@ -249,18 +245,7 @@ mod win {
         if sid.len() < 8 || sid[0] != 1 || sid.len() != 8 + 4 * sid[1] as usize {
             return None;
         }
-        let (mut name, mut dom) = ([0u16; 256], [0u16; 256]);
-        let (mut nl, mut dl) = (name.len() as u32, dom.len() as u32);
-        let mut use_: SID_NAME_USE = 0;
-        let ok = unsafe {
-            LookupAccountSidW(std::ptr::null(), sid.as_ptr() as *mut _, name.as_mut_ptr(), &mut nl, dom.as_mut_ptr(), &mut dl, &mut use_)
-        };
-        if ok == 0 {
-            return None;
-        }
-        let n = String::from_utf16_lossy(&name[..(nl as usize).min(name.len())]);
-        let d = String::from_utf16_lossy(&dom[..(dl as usize).min(dom.len())]);
-        Some(if d.is_empty() { n } else { format!("{d}\\{n}") })
+        crate::win::sid_name(sid.as_ptr() as *mut _)
     }
 
     fn err(what: &str, rc: u32) -> String {

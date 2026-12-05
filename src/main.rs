@@ -16,6 +16,8 @@ mod model;
 mod parse;
 mod raster;
 mod tail;
+#[cfg(windows)]
+mod win;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
@@ -203,14 +205,7 @@ fn spalten_laden() -> [bool; HEADERS.len()] {
 fn spalten_speichern(hidden: &[bool; HEADERS.len()]) {
     let Some(p) = spalten_pfad() else { return };
     let text: String = HEADERS.iter().zip(hidden).filter(|(_, h)| **h).map(|(n, _)| format!("{n}\r\n")).collect();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = p.with_extension("txt.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    if export::write_new(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = export::speichern_ersetzen(&p, text);
 }
 
 /// Kontextmenü der Spaltenköpfe: Spalten ein- und ausblenden. Liefert true bei Änderung.
@@ -477,6 +472,20 @@ fn kachel(ui: &mut egui::Ui, breite: f32, wert: usize, text: &str, farbe: Color3
 fn abschnitt(ui: &mut egui::Ui, t: &str) {
     ui.add_space(10.0);
     ui.label(RichText::new(t).small().strong().color(f().grau));
+}
+
+/// Kopfzeile der Reiter: Titel, Untertitel und Suchfeld rechts.
+fn reiter_kopf(ui: &mut egui::Ui, titel: &str, unter: &str, suche: &mut String, hinweis: &str) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.heading(RichText::new(titel).strong());
+            ui.label(RichText::new(unter).color(f().grau));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::TextEdit::singleline(suche).hint_text(hinweis).desired_width(260.0).margin(Margin::symmetric(10, 6)));
+        });
+    });
+    ui.add_space(14.0);
 }
 
 /// Zahnrad-Symbol als Knopf (selbst gezeichnet – nicht jede Schrift hat das Zeichen).
@@ -854,16 +863,8 @@ impl App {
         rows.sort_by(|a, b| b.last.cmp(&a.last));
         let summe: u64 = rows.iter().map(|r| r.count).sum();
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading(RichText::new("Fehlanmeldungen").strong());
-                ui.label(RichText::new(format!("Fehlgeschlagene Anmeldungen je Benutzer und IP · letzte 24 h · {} Versuche", tausend(summe))).color(f().grau));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.fehler_filter).hint_text("Suchen: Benutzer, IP, Rechner").desired_width(260.0).margin(Margin::symmetric(10, 6)));
-            });
-        });
-        ui.add_space(14.0);
+        let unter = format!("Fehlgeschlagene Anmeldungen je Benutzer und IP · letzte 24 h · {} Versuche", tausend(summe));
+        reiter_kopf(ui, "Fehlanmeldungen", &unter, &mut self.fehler_filter, "Suchen: Benutzer, IP, Rechner");
         let aus = self.einst.ausnahmen.clone();
         let fehler_benutzer = self.einst.schwellen.fehler_benutzer as u64;
         karte(ui, 12, |ui| {
@@ -1154,16 +1155,8 @@ impl App {
         }
         rows.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading(RichText::new("SMTP-Einlieferung").strong());
-                ui.label(RichText::new("Geräte und Programme, die per SMTP als interne Absender Mails einliefern · letzte 24 h").color(f().grau));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.smtp_filter).hint_text("Suchen: IP, Absender, Rechner").desired_width(260.0).margin(Margin::symmetric(10, 6)));
-            });
-        });
-        ui.add_space(14.0);
+        let unter = "Geräte und Programme, die per SMTP als interne Absender Mails einliefern · letzte 24 h";
+        reiter_kopf(ui, "SMTP-Einlieferung", unter, &mut self.smtp_filter, "Suchen: IP, Absender, Rechner");
         karte(ui, 12, |ui| {
             if rows.is_empty() {
                 ui.add_space(8.0);
@@ -1276,6 +1269,59 @@ impl App {
         }
         ui.add(egui::Label::new(RichText::new(info).size(10.5).color(f().grau)).truncate())
             .on_hover_text(format!("{}\n\nNur Mails, die per SMTP eingeliefert wurden – Internet-Post und Mails aus Outlook erscheinen hier nicht.", self.tracking_dir.display()));
+    }
+
+    /// Suche anwenden und nach der gewählten Spalte sortieren. Der Sortierschlüssel wird je Zeile
+    /// einmal berechnet (vorher bei jedem Vergleich: Rechnername, Postfachtext …).
+    fn suchen_und_sortieren(&self, rows: Vec<Conn>, now: i64, dir: Option<&directory::Directory>) -> Vec<Conn> {
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Key {
+            Zahl(i64),
+            Ip(Option<std::net::IpAddr>),
+            Text(String),
+        }
+        let f = self.filter.to_lowercase();
+        let low = |t: &str| Key::Text(t.to_lowercase());
+        let mut keyed: Vec<(Key, Conn)> = rows
+            .into_iter()
+            .filter(|c| {
+                f.is_empty()
+                    || c.user_full.to_lowercase().contains(&f)
+                    || c.user.to_lowercase().contains(&f)
+                    || c.ip.contains(&f)
+                    || self.host(&c.ip).to_lowercase().contains(&f)
+                    // auch nach Postfach suchen: wer greift auf „Beratungsstelle“ zu?
+                    || postfaecher(c, dir).iter().any(|p| p.1.to_lowercase().contains(&f))
+            })
+            .map(|c| {
+                let k = match self.sort_col {
+                    0 => Key::Zahl(match self.state(&c, now) {
+                        State::Active => 0,
+                        State::Recent => 1,
+                        State::Idle => 2,
+                    }),
+                    1 => Key::Text(c.kind.label().to_string()),
+                    2 => low(&c.user),
+                    3 => Key::Ip(c.ip.parse().ok()),
+                    4 => low(&self.host(&c.ip)),
+                    5 => Key::Text(land_text(&c)),
+                    6 | 7 => Key::Zahl(c.last_seen),
+                    8 => low(&c.software),
+                    9 => low(&c.mode),
+                    10 => low(&c.protocol),
+                    11 => Key::Zahl(c.hits as i64),
+                    _ => low(&postfach_text(&c, dir)),
+                };
+                (k, c)
+            })
+            .collect();
+        keyed.sort_by(|(ka, a), (kb, b)| {
+            let o = ka.cmp(kb);
+            let o = if self.sort_desc { o.reverse() } else { o };
+            // Bei Gleichstand: zuletzt aktive zuerst
+            o.then(b.last_seen.cmp(&a.last_seen))
+        });
+        keyed.into_iter().map(|(_, c)| c).collect()
     }
 
     fn host(&self, ip: &str) -> String {
@@ -1511,8 +1557,9 @@ impl App {
                     Kind::Ews => kacheln.4 += 1,
                 }
             }
-            let f = self.filter.to_lowercase();
-            let mut rows: Vec<Conn> = s
+            // Unter der Sperre nur die billigen Filter und die Kopie – Suche und Sortierung danach,
+            // damit der Lesethread nicht auf die Oberfläche warten muss
+            let rows: Vec<Conn> = s
                 .model
                 .conns
                 .values()
@@ -1524,46 +1571,12 @@ impl App {
                 })
                 .filter(|c| !self.hide_system || !is_system(c))
                 .filter(|c| self.show_old || now - c.last_seen <= RECENT_SECS.max(self.active_secs(c.kind) * 2))
-                .filter(|c| {
-                    f.is_empty()
-                        || c.user_full.to_lowercase().contains(&f)
-                        || c.user.to_lowercase().contains(&f)
-                        || c.ip.contains(&f)
-                        || self.host(&c.ip).to_lowercase().contains(&f)
-                        // auch nach Postfach suchen: wer greift auf „Beratungsstelle“ zu?
-                        || postfaecher(c, dir.as_deref()).iter().any(|p| p.1.to_lowercase().contains(&f))
-                })
                 .cloned()
                 .collect();
-            let rank = |c: &Conn| match self.state(c, now) {
-                State::Active => 0,
-                State::Recent => 1,
-                State::Idle => 2,
-            };
-            let low = |t: &str| t.to_lowercase();
-            let land = |c: &Conn| land_text(c);
-            rows.sort_by(|a, b| {
-                let o = match self.sort_col {
-                    0 => rank(a).cmp(&rank(b)),
-                    1 => a.kind.label().cmp(b.kind.label()),
-                    2 => low(&a.user).cmp(&low(&b.user)),
-                    3 => a.ip.parse::<std::net::IpAddr>().ok().cmp(&b.ip.parse::<std::net::IpAddr>().ok()),
-                    4 => low(&self.host(&a.ip)).cmp(&low(&self.host(&b.ip))),
-                    5 => land(a).cmp(&land(b)),
-                    6 | 7 => a.last_seen.cmp(&b.last_seen),
-                    8 => low(&a.software).cmp(&low(&b.software)),
-                    9 => low(&a.mode).cmp(&low(&b.mode)),
-                    10 => low(&a.protocol).cmp(&low(&b.protocol)),
-                    11 => a.hits.cmp(&b.hits),
-                    _ => low(&postfach_text(a, dir.as_deref())).cmp(&low(&postfach_text(b, dir.as_deref()))),
-                };
-                let o = if self.sort_desc { o.reverse() } else { o };
-                // Bei Gleichstand: zuletzt aktive zuerst
-                o.then(b.last_seen.cmp(&a.last_seen))
-            });
             let geo_status = (geo::status_kurz(s.geo.as_deref()), geo::status_line(s.geo.as_deref(), now));
             (rows, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, kacheln, dir, s.dir_status.clone())
         };
+        let rows = self.suchen_und_sortieren(rows, now, dir.as_deref());
         // Personen über alle Zugriffsarten (Kurzname) und Verbindungen je Typ
         let (active_users, n_outlook, n_owa, n_mobile, n_ews) = kacheln;
 
@@ -2316,43 +2329,6 @@ fn parse_args() -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
         }
     }
     Ok((dirs, tracking))
-}
-
-#[cfg(windows)]
-mod win {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetDefaultDllDirectories(flags: u32) -> i32;
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, typ: u32) -> i32;
-    }
-
-    /// DLLs nur noch aus System32 laden (Schutz gegen DLL-Planting im Programmordner).
-    pub fn harden_dll_search() {
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-        unsafe {
-            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-    }
-
-    /// Hinweis (Info-Symbol) statt Fehler
-    pub fn message_info(text: &str) {
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (t, c) = (w(text), w("Exchange-Monitor"));
-        unsafe {
-            MessageBoxW(core::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x40);
-        }
-    }
-
-    pub fn message(text: &str) {
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (t, c) = (w(text), w("Exchange Outlook-Monitor"));
-        unsafe {
-            MessageBoxW(core::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x10);
-        }
-    }
 }
 
 fn fail(msg: &str) {

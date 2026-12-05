@@ -30,6 +30,20 @@ pub fn write_new(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> 
     f.write_all(content.as_ref())
 }
 
+/// Einstellungsdatei ersetzen, ohne dass bei einem Abbruch eine halbe Datei übrig bleibt:
+/// Ordner anlegen, in eine neue Temp-Datei schreiben, dann umbenennen.
+pub fn speichern_ersetzen(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    write_new(&tmp, content)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Zielordner: Dokumente des angemeldeten Benutzers, sonst Benutzerprofil, sonst Temp.
 pub fn target_dir() -> PathBuf {
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);

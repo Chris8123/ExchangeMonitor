@@ -144,15 +144,7 @@ pub fn save_allowed(path: &Path, set: &HashSet<String>) -> std::io::Result<()> {
         let name = crate::laender::LAENDER.iter().find(|(k, _)| *k == c.as_str()).map(|(_, n)| *n).unwrap_or("");
         text.push_str(&format!("{c}  # {name}\r\n"));
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("txt.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    crate::export::write_new(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::export::speichern_ersetzen(path, text)
 }
 
 /// Optionale, von Hand abgelegte Datenbank neben der exe (wird nur gelesen).

@@ -3,9 +3,9 @@
 //! vorn geholt; läuft es in einer anderen Sitzung, nennt eine Meldung Benutzer und Sitzung.
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
 use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use crate::win::w;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
@@ -14,10 +14,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// SeCreateGlobalPrivilege (Administratoren, Dienste) Objekte anlegen – ein normaler Benutzer
 /// kann den Namen also nicht vorab belegen und den Start blockieren.
 const MUTEX: &str = "Global\\Exchange-Monitor-Einzelinstanz-6f1c3a9e";
-
-fn w(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// Anderes laufendes Exemplar.
 struct Andere {
@@ -85,7 +81,7 @@ fn andere_instanz() -> Option<Andere> {
         }
         let name = unsafe { wstr(p.pProcessName, 260) }.to_lowercase();
         if name == exe {
-            let user = if p.pUserSid.is_null() { String::new() } else { sid_name(p.pUserSid) };
+            let user = if p.pUserSid.is_null() { String::new() } else { crate::win::sid_name(p.pUserSid).unwrap_or_default() };
             treffer = Some(Andere { pid: p.ProcessId, session: p.SessionId, user });
             break;
         }
@@ -101,19 +97,6 @@ unsafe fn wstr(p: *const u16, max: usize) -> String {
         n += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
-}
-
-fn sid_name(sid: *mut core::ffi::c_void) -> String {
-    let (mut name, mut dom) = ([0u16; 256], [0u16; 256]);
-    let (mut nl, mut dl) = (name.len() as u32, dom.len() as u32);
-    let mut use_: SID_NAME_USE = 0;
-    let ok = unsafe { LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut nl, dom.as_mut_ptr(), &mut dl, &mut use_) };
-    if ok == 0 {
-        return String::new();
-    }
-    let n = String::from_utf16_lossy(&name[..(nl as usize).min(name.len())]);
-    let d = String::from_utf16_lossy(&dom[..(dl as usize).min(dom.len())]);
-    crate::parse::sanitize(&if d.is_empty() { n } else { format!("{d}\\{n}") })
 }
 
 /// Holt das Fenster der anderen Instanz nach vorn – nur wenn es wirklich zu deren Prozess gehört.

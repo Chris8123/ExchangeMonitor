@@ -298,15 +298,7 @@ impl Einstellungen {
     }
 
     pub fn speichern_nach(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        crate::export::write_new(&tmp, self.als_text())?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        crate::export::speichern_ersetzen(path, self.als_text())
     }
 }
 
