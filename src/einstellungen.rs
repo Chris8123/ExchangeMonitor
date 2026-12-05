@@ -314,6 +314,11 @@ impl Einstellungen {
 mod tests {
     use super::*;
 
+    /// Vollständiger Pfad für das jeweilige System (unter Windows z. B. "C:\\log\\a")
+    fn abs(teil: &str) -> String {
+        if cfg!(windows) { format!("C:\\{}", teil.replace('/', "\\")) } else { format!("/{teil}") }
+    }
+
     #[test]
     fn netze() {
         let n = Netz::parse("192.168.10.0/24").unwrap();
@@ -340,8 +345,8 @@ mod tests {
     fn hin_und_zurueck() {
         let mut e = Einstellungen::default();
         e.erscheinung = Erscheinung::Dunkel;
-        e.log_dirs = vec![PathBuf::from("/var/log/a"), PathBuf::from("/var/log/b")];
-        e.tracking_dir = Some(PathBuf::from("/var/log/trk"));
+        e.log_dirs = vec![PathBuf::from(abs("log/a")), PathBuf::from(abs("log/b"))];
+        e.tracking_dir = Some(PathBuf::from(abs("log/trk")));
         e.schwellen.fehler_benutzer = 25;
         e.ausnahmen.benutzer = Ausnahmen::benutzer_aus("FIRMA\\Svc-Scan\nmeier\nmeier\n");
         e.ausnahmen.netze = Ausnahmen::netze_aus("203.0.113.0/24").0;
@@ -355,20 +360,24 @@ mod tests {
 
     #[test]
     fn unsaubere_datei() {
-        let t = "erscheinung=lila\nlogordner=relativ\\pfad\nlogordner=/ok\nlogordner=/mit\u{202E}bidi\n\
-                 schwelle_fehler_ip=0\nschwelle_fehler_benutzer=99999999\nschwelle_ips_je_benutzer=7\n\
-                 ausnahme_ip=murks\nunbekannt=1\nohne_gleich\nmelden=0\n";
-        let e = Einstellungen::aus_text(t);
+        let t = format!(
+            "erscheinung=lila\nlogordner=relativ\\pfad\nlogordner={}\nlogordner={}\n\
+             schwelle_fehler_ip=0\nschwelle_fehler_benutzer=99999999\nschwelle_ips_je_benutzer=7\n\
+             ausnahme_ip=murks\nunbekannt=1\nohne_gleich\nmelden=0\n",
+            abs("ok"),
+            abs("mit\u{202E}bidi")
+        );
+        let e = Einstellungen::aus_text(&t);
         assert_eq!(e.erscheinung, Erscheinung::System);
-        assert_eq!(e.log_dirs, vec![PathBuf::from("/ok")]);
+        assert_eq!(e.log_dirs, vec![PathBuf::from(abs("ok"))]);
         assert_eq!(e.schwellen.fehler_ip, crate::model::ALERT_FAILS_IP);
         assert_eq!(e.schwellen.fehler_benutzer, crate::model::ALERT_FAILS_USER);
         assert_eq!(e.schwellen.ips_je_benutzer, 7);
         assert!(e.ausnahmen.netze.is_empty() && !e.melden);
-        let (ok, falsch) = pfade_aus("/a\nrelativ\n\n/b\n");
+        let (ok, falsch) = pfade_aus(&format!("{}\nrelativ\n\n{}\n", abs("a"), abs("b")));
         assert_eq!((ok.len(), falsch), (2, vec!["relativ".to_string()]));
         // zu viele Ordner werden begrenzt
-        let viele: String = (0..100).map(|i| format!("logordner=/d{i}\n")).collect();
+        let viele: String = (0..100).map(|i| format!("logordner={}\n", abs(&format!("d{i}")))).collect();
         assert_eq!(Einstellungen::aus_text(&viele).log_dirs.len(), MAX_ORDNER);
     }
 
