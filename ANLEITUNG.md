@@ -61,7 +61,8 @@ Heller, aufgeräumter Stil, Seitenleiste mit Filtern und Export, Kacheln mit den
 
 ## Hinweise auf Auffälligkeiten
 
-Oben rot angezeigt; betroffene Benutzer sind in der Tabelle rot markiert. Zeitraum jeweils 60 Minuten:
+Oben rot angezeigt; betroffene Benutzer sind in der Tabelle rot markiert. Zeitraum jeweils 60 Minuten.
+Die Schwellen lassen sich in den **Einstellungen** ändern (Voreinstellung in der Tabelle):
 
 | Hinweis | Schwelle |
 |---|---|
@@ -88,6 +89,40 @@ Konten, gibt es weiterhin einen IP-Hinweis – die App-Kennung kann ein Angreife
 
 Ausnahme: Die **Outlook-App für iOS/Android** holt Mails über Microsofts Cloud. Deren IPs (oft USA/Irland)
 sagen nichts über den Standort und lösen keinen Hinweis aus (Spalte „Land“ neutral, Erklärung im Tooltip).
+
+**Quittieren:** Jeder Hinweis hat einen Knopf „quittieren“. Er wird dann bis zum Neustart ausgeblendet und
+zählt nicht mehr in der Kachel – ändert sich der Hinweis (z. B. weitere Fehlversuche), erscheint er wieder.
+„… quittierte einblenden“ zeigt sie grau an.
+
+**Ausnahmen** (Einstellungen): Für eingetragene Benutzer gibt es keine Hinweise; für eingetragene IPs bzw. Netze
+(z. B. `203.0.113.10` oder `192.168.50.0/24`) zählen Anmeldungen und Fehlversuche nicht für Hinweise. Im Reiter
+„Fehlanmeldungen“ erscheinen sie trotzdem, mit „Ausnahme“ markiert. Netze größer als /8 (IPv4) bzw. /32 (IPv6) werden
+abgelehnt, damit nicht versehentlich alles ausgenommen wird.
+
+**Meldung:** Taucht ein neuer Hinweis auf, während das Fenster im Hintergrund ist, blinkt das Symbol in der
+Taskleiste (abschaltbar in den Einstellungen). Beim Programmstart wird nicht gemeldet.
+
+## Reiter „Fehlanmeldungen“
+
+Unten in der Seitenleiste: **„Fehlanmeldungen »“**. Alle fehlgeschlagenen Anmeldungen der letzten 24 Stunden,
+je Benutzer, IP und Typ zusammengefasst: Rechner, Land, Anzahl Versuche, erstmals, zuletzt, Anmerkung
+(„Outlook-App (Microsoft-Cloud)“ bzw. „Ausnahme“). Rot: Land nicht erlaubt bzw. Versuche ab der Hinweis-Schwelle.
+Suche nach Benutzer, IP oder Rechner.
+
+## Einstellungen (Zahnrad oben links)
+
+* **Erscheinungsbild:** wie Windows, hell oder dunkel.
+* **Logordner** (einer je Zeile) und **Ordner der Nachrichtenverfolgung**; unter jedem steht, ob er vorhanden ist.
+  „Standardordner von Exchange einsetzen“ stellt die Voreinstellung wieder her. Änderungen gelten **sofort**
+  (alles wird neu eingelesen). Wurden die Ordner per Befehlszeile (`--log-dir`, `--tracking-dir`) angegeben,
+  gelten diese und sind hier nicht änderbar. Auch Freigaben eines anderen Servers (`\\server\d$\…`) sind möglich.
+* **Hinweise ab:** die Schwellen aus der Tabelle oben, „Voreinstellung“ setzt sie zurück.
+* **Ausnahmen** und **Meldung:** siehe oben.
+* **Aktueller Stand:** Version, Speicherort der Einstellungen, Programm, Ordner, AD, GeoIP, erlaubte Länder,
+  ausgeblendete Spalten.
+
+Gespeichert wird mit „Übernehmen und speichern“ in `%APPDATA%\Exchange-Monitor\einstellungen.txt`;
+„Abbrechen“, das Kreuz oder Esc verwerfen die Änderungen.
 
 ## EWS (Exchange Web Services)
 
@@ -169,9 +204,9 @@ Das Programm läuft auf einem Server nur einmal, auch wenn mehrere Admins per RD
 
 ## Hell / dunkel
 
-Das Programm übernimmt die Windows-Einstellung *Einstellungen → Personalisierung → Farben →
-Standard-App-Modus*. Wird sie umgestellt, wechselt das Fenster sofort. Einen eigenen Schalter gibt es bewusst nicht.
-Meldet Windows nichts (ältere Server-Versionen), bleibt es hell.
+Voreinstellung „wie Windows“: Das Programm übernimmt *Einstellungen → Personalisierung → Farben →
+Standard-App-Modus* und wechselt sofort mit. Meldet Windows nichts (ältere Server-Versionen), bleibt es hell.
+In den Einstellungen lässt es sich auch fest auf hell oder dunkel stellen.
 
 ## GeoIP (Spalte „Land“)
 

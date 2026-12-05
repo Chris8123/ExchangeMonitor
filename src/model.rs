@@ -1,6 +1,7 @@
 //! Fasst Logereignisse zu Verbindungen (Benutzer + IP) zusammen.
 
 use crate::geo::{Country, Geo};
+use crate::einstellungen::{Ausnahmen, Schwellen};
 use crate::parse::{is_outlook_app, is_system_user, short_user, Event, Failure, Kind, SmtpEvent};
 use std::collections::HashSet;
 use std::collections::HashMap;
@@ -258,13 +259,31 @@ pub const ALERT_FAILS_IP: usize = 20;
 /// Ab so vielen verschiedenen Konten mit Outlook-App-Kennung von einer IP: Verdacht auf
 /// Passwort-Spraying mit vorgetäuschtem User-Agent.
 pub const ALERT_APP_SPRAY_ACCOUNTS: usize = 5;
+/// So lange bleiben Fehlanmeldungen im Reiter „Fehlanmeldungen“.
+const LOG_RETENTION: i64 = 24 * 3600;
 /// Obergrenzen gegen Speicher-DoS (z. B. Passwort-Spraying mit zufälligen Namen).
 const MAX_FAIL_KEYS: usize = 5_000;
 const MAX_FAIL_PER_KEY: usize = 1_000;
 
+/// Eine Zeile im Reiter „Fehlanmeldungen“: je Benutzer, IP und Typ über 24 h zusammengefasst.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailRow {
+    /// Kurzname, klein
+    pub user: String,
+    pub ip: String,
+    pub kind: Kind,
+    pub count: u64,
+    pub first: i64,
+    pub last: i64,
+    /// über die Outlook-App (Microsoft-Cloud)
+    pub via_app: bool,
+}
+
 /// Fehlgeschlagene Anmeldungen der letzten 60 Minuten, je Benutzer (Kurzname) und je IP.
 #[derive(Default)]
 pub struct Failures {
+    /// Reiter „Fehlanmeldungen“ (24 h), unabhängig von Ausnahmen
+    pub log: HashMap<(String, String, Kind), FailRow>,
     pub by_user: HashMap<String, Vec<i64>>,
     pub by_ip: HashMap<String, Vec<i64>>,
     /// Anteil je Benutzer, der über die Outlook-App (Microsoft-Cloud) kam
@@ -291,8 +310,31 @@ fn push_capped<T>(map: &mut HashMap<String, Vec<T>>, key: String, val: T) {
 }
 
 impl Failures {
+    #[cfg(test)]
     pub fn add(&mut self, f: &Failure) {
+        self.add_gefiltert(f, false);
+    }
+
+    /// `ausgenommen`: IP steht in den Ausnahmen – nur im Reiter zeigen, nicht für Hinweise zählen.
+    pub fn add_gefiltert(&mut self, f: &Failure, ausgenommen: bool) {
         let user = short_user(&f.user).to_lowercase();
+        let key = (user.clone(), f.ip.clone(), f.kind);
+        if let Some(r) = self.log.get_mut(&key) {
+            r.count = r.count.saturating_add(1);
+            r.first = r.first.min(f.ts);
+            r.last = r.last.max(f.ts);
+        } else {
+            if self.log.len() >= MAX_FAIL_KEYS {
+                // ältesten Eintrag verdrängen (Flut mit zufälligen Namen)
+                if let Some(k) = self.log.iter().min_by_key(|(_, r)| r.last).map(|(k, _)| k.clone()) {
+                    self.log.remove(&k);
+                }
+            }
+            self.log.insert(key, FailRow { user: user.clone(), ip: f.ip.clone(), kind: f.kind, count: 1, first: f.ts, last: f.ts, via_app: f.via_app });
+        }
+        if ausgenommen {
+            return;
+        }
         push_capped(&mut self.by_user, user.clone(), f.ts);
         if f.via_app {
             // Die IP ist ein Microsoft-Server, über den viele Apps laufen: nur beim Benutzer zählen
@@ -304,6 +346,7 @@ impl Failures {
     }
 
     pub fn prune(&mut self, now: i64) {
+        self.log.retain(|_, r| now - r.last <= LOG_RETENTION);
         for map in [&mut self.by_user, &mut self.by_ip, &mut self.by_user_app] {
             map.retain(|_, v| {
                 v.retain(|&t| now - t <= ALERT_WINDOW);
@@ -336,12 +379,20 @@ pub fn via_microsoft_cloud(c: &Conn) -> bool {
 }
 
 /// Erzeugt Hinweise auf auffällige Zugriffe.
-pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allowed: &HashSet<String>) -> Vec<Alert> {
+pub fn alerts(
+    model: &Model,
+    fails: &Failures,
+    now: i64,
+    geo: Option<&Geo>,
+    allowed: &HashSet<String>,
+    schwellen: &Schwellen,
+    ausnahmen: &Ausnahmen,
+) -> Vec<Alert> {
     let mut out = Vec::new();
     // Erfolgreiche Anmeldungen aus Ländern, die nicht als erlaubt angehakt sind
     let mut foreign: HashMap<(String, String), (String, Vec<&str>)> = HashMap::new();
     for c in model.conns.values() {
-        if now - c.last_seen > ALERT_WINDOW || is_system_user(&c.user_full) || via_microsoft_cloud(c) {
+        if now - c.last_seen > ALERT_WINDOW || is_system_user(&c.user_full) || via_microsoft_cloud(c) || ausnahmen.ip(&c.ip) {
             continue;
         }
         if let Some(cc) = c.country.as_ref().filter(|cc| !allowed.contains(&cc.code)) {
@@ -359,7 +410,7 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
     // EWS-Zugriffe von Skript-Werkzeugen (curl, PowerShell, Python …) statt eines Mailprogramms
     let mut skripte: HashMap<(String, &str), Vec<&str>> = HashMap::new();
     for c in model.conns.values() {
-        if c.kind != Kind::Ews || now - c.last_seen > ALERT_WINDOW || is_system_user(&c.user_full) {
+        if c.kind != Kind::Ews || now - c.last_seen > ALERT_WINDOW || is_system_user(&c.user_full) || ausnahmen.ip(&c.ip) {
             continue;
         }
         if let Some(tool) = crate::parse::script_client(&c.software) {
@@ -375,12 +426,12 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
     }
     let mut ips: HashMap<String, HashSet<&str>> = HashMap::new();
     for c in model.conns.values() {
-        if now - c.last_seen <= ALERT_WINDOW && !is_system_user(&c.user_full) {
+        if now - c.last_seen <= ALERT_WINDOW && !is_system_user(&c.user_full) && !ausnahmen.ip(&c.ip) {
             ips.entry(c.user.to_lowercase()).or_default().insert(&c.ip);
         }
     }
     for (user, set) in ips {
-        if set.len() >= ALERT_MANY_IPS {
+        if set.len() >= schwellen.ips_je_benutzer {
             out.push(Alert {
                 text: format!("{user}: {} verschiedene IP-Adressen in 60 min", set.len()),
                 user: Some(user),
@@ -390,7 +441,7 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
     }
     let more = |n: usize| if n >= MAX_FAIL_PER_KEY { format!("mind. {n}") } else { n.to_string() };
     for (user, v) in &fails.by_user {
-        if v.len() >= ALERT_FAILS_USER {
+        if v.len() >= schwellen.fehler_benutzer {
             let app = fails.by_user_app.get(user).map_or(0, Vec::len);
             let zusatz = match app {
                 0 => String::new(),
@@ -405,7 +456,7 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
         }
     }
     for (ip, v) in &fails.by_ip {
-        if v.len() >= ALERT_FAILS_IP {
+        if v.len() >= schwellen.fehler_ip {
             let land = geo.and_then(|g| g.country(ip)).map(|c| format!(" aus {} ({})", c.name, c.code)).unwrap_or_default();
             out.push(Alert {
                 text: format!("IP {ip}{land}: {} fehlgeschlagene Anmeldungen in 60 min", more(v.len())),
@@ -418,7 +469,7 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
     // verschiedene Konten von einer IP passen nicht zu echten Apps mit altem Passwort.
     for (ip, v) in &fails.by_ip_app {
         let konten: HashSet<&str> = v.iter().map(|(_, u)| u.as_str()).collect();
-        if konten.len() >= ALERT_APP_SPRAY_ACCOUNTS && v.len() >= ALERT_FAILS_IP {
+        if konten.len() >= schwellen.spray_konten && v.len() >= schwellen.fehler_ip {
             let land = geo.and_then(|g| g.country(ip)).map(|c| format!(" aus {} ({})", c.name, c.code)).unwrap_or_default();
             out.push(Alert {
                 text: format!(
@@ -431,6 +482,8 @@ pub fn alerts(model: &Model, fails: &Failures, now: i64, geo: Option<&Geo>, allo
             });
         }
     }
+    // Ausgenommene Benutzer bekommen keine Hinweise (IP-Hinweise bleiben)
+    out.retain(|a| a.user.as_deref().is_none_or(|u| !ausnahmen.benutzer(u)));
     out.sort_by(|a, b| b.count.cmp(&a.count).then(a.text.cmp(&b.text)));
     out
 }
@@ -502,7 +555,7 @@ mod tests {
         for _ in 0..25 {
             f.add(&Failure { ts: 1000, kind: Kind::Owa, user: "x".into(), ip: "45.9.9.9".into(), via_app: false });
         }
-        let a = alerts(&m, &f, 1100, None, &crate::geo::default_allowed());
+        let a = alerts(&m, &f, 1100, None, &crate::geo::default_allowed(), &Schwellen::default(), &Ausnahmen::default());
         assert_eq!(a.len(), 4, "{a:?}"); // reisender, opfer, x, IP 45.9.9.9
         assert!(a.iter().any(|x| x.user.as_deref() == Some("reisender")));
         assert!(a.iter().any(|x| x.user.as_deref() == Some("opfer")));
@@ -522,7 +575,7 @@ mod tests {
             f.add(&Failure { ts: 1, kind: Kind::Owa, user: format!("ziel{i}"), ip: "185.220.101.7".into(), via_app: false });
         }
         assert!(f.by_ip.len() <= MAX_FAIL_KEYS);
-        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed());
+        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed(), &Schwellen::default(), &Ausnahmen::default());
         assert!(a.iter().any(|x| x.text.starts_with("IP 185.220.101.7: 30")), "{a:?}");
     }
 
@@ -537,7 +590,7 @@ mod tests {
         app.software = "Outlook-iOS-Android/1.0".into();
         m.add(app);
         m.fill_countries(&geo);
-        let a = alerts(&m, &Failures::default(), 1100, Some(&geo), &crate::geo::default_allowed());
+        let a = alerts(&m, &Failures::default(), 1100, Some(&geo), &crate::geo::default_allowed(), &Schwellen::default(), &Ausnahmen::default());
         assert_eq!(a.len(), 1, "{a:?}");
         assert!(a[0].text.contains("reise: Anmeldung aus Russland (RU)"));
     }
@@ -549,7 +602,7 @@ mod tests {
             f.add(&Failure { ts: 1, kind: Kind::Mobile, user: "FIRMA\\boese".into(), ip: format!("40.104.129.{}", i % 2), via_app: true });
         }
         assert!(f.by_ip.is_empty());
-        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed());
+        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed(), &Schwellen::default(), &Ausnahmen::default());
         assert_eq!(a.len(), 1, "{a:?}");
         assert!(a[0].text.starts_with("boese: 30 fehlgeschlagene Anmeldungen in 60 min über die Outlook-App"));
     }
@@ -560,7 +613,7 @@ mod tests {
         for i in 0..30 {
             f.add(&Failure { ts: 1, kind: Kind::Mobile, user: format!("FIRMA\\konto{i}"), ip: "185.220.101.7".into(), via_app: true });
         }
-        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed());
+        let a = alerts(&Model::default(), &f, 2, None, &crate::geo::default_allowed(), &Schwellen::default(), &Ausnahmen::default());
         assert!(a.iter().any(|x| x.text.contains("185.220.101.7") && x.text.contains("30 Konten")), "{a:?}");
     }
 
@@ -611,11 +664,11 @@ mod tests {
         m.add(Event { kind: Kind::Ews, software: "curl/8.13.0".into(), ..ev("FIRMA\\meier", "192.168.1.5", 1000) });
         m.add(Event { kind: Kind::Ews, software: "Nine/4.9".into(), ..ev("FIRMA\\otto", "192.168.1.6", 1000) });
         m.add(Event { kind: Kind::Owa, software: "curl/8.13.0".into(), ..ev("FIRMA\\owa", "192.168.1.7", 1000) });
-        let a = alerts(&m, &Failures::default(), 1000, None, &HashSet::new());
+        let a = alerts(&m, &Failures::default(), 1000, None, &HashSet::new(), &Schwellen::default(), &Ausnahmen::default());
         let t: Vec<&str> = a.iter().map(|a| a.text.as_str()).collect();
         assert_eq!(t, vec!["meier: EWS-Zugriff per Skript (curl) – IP 192.168.1.5"]);
         // nach Ablauf des Zeitfensters kein Hinweis mehr
-        assert!(alerts(&m, &Failures::default(), 1000 + ALERT_WINDOW + 1, None, &HashSet::new()).is_empty());
+        assert!(alerts(&m, &Failures::default(), 1000 + ALERT_WINDOW + 1, None, &HashSet::new(), &Schwellen::default(), &Ausnahmen::default()).is_empty());
     }
 
     #[test]
@@ -643,5 +696,47 @@ mod tests {
         assert_eq!(m.senders.len(), MAX_SMTP_SENDERS);
         m.prune(1000 + MAX_SMTP_SENDERS as i64 + 100, 10);
         assert!(m.senders.len() <= 11);
+    }
+
+    #[test]
+    fn schwellen_und_ausnahmen() {
+        let fail = |user: &str, ip: &str, ts: i64| Failure { ts, kind: Kind::Owa, user: user.into(), ip: ip.into(), via_app: false };
+        let mut f = Failures::default();
+        for i in 0..4 {
+            f.add(&fail("FIRMA\\meier", "203.0.113.5", 100 + i));
+        }
+        let leer = Model::default();
+        let erlaubt = crate::geo::default_allowed();
+        // Standard (10) reicht nicht, eigene Schwelle 3 schon
+        assert!(alerts(&leer, &f, 200, None, &erlaubt, &Schwellen::default(), &Ausnahmen::default()).is_empty());
+        let s3 = Schwellen { fehler_benutzer: 3, ..Schwellen::default() };
+        assert_eq!(alerts(&leer, &f, 200, None, &erlaubt, &s3, &Ausnahmen::default()).len(), 1);
+        // Benutzer ausgenommen: kein Hinweis
+        let aus = Ausnahmen { benutzer: vec!["meier".into()], netze: vec![] };
+        assert!(alerts(&leer, &f, 200, None, &erlaubt, &s3, &aus).is_empty());
+        // IP ausgenommen: Fehler zählen nicht für Hinweise, erscheinen aber im Reiter
+        let netz = Ausnahmen { benutzer: vec![], netze: Ausnahmen::netze_aus("203.0.113.0/24").0 };
+        let mut g = Failures::default();
+        for i in 0..4 {
+            g.add_gefiltert(&fail("FIRMA\\otto", "203.0.113.5", 100 + i), netz.ip("203.0.113.5"));
+        }
+        assert!(alerts(&leer, &g, 200, None, &erlaubt, &s3, &netz).is_empty());
+        let r = &g.log[&("otto".to_string(), "203.0.113.5".to_string(), Kind::Owa)];
+        assert_eq!((r.count, r.first, r.last), (4, 100, 103));
+        // Reiter-Liste bleibt 24 h, Hinweis-Zähler nur 60 min
+        g.prune(100 + 2 * ALERT_WINDOW);
+        assert_eq!((g.log.len(), g.by_user.len()), (1, 0));
+        g.prune(103 + LOG_RETENTION + 1);
+        assert!(g.log.is_empty());
+    }
+
+    #[test]
+    fn fail_log_begrenzt() {
+        let mut f = Failures::default();
+        for i in 0..(MAX_FAIL_KEYS + 50) {
+            f.add(&Failure { ts: i as i64, kind: Kind::Owa, user: format!("x{i}"), ip: "198.51.100.1".into(), via_app: false });
+        }
+        assert_eq!(f.log.len(), MAX_FAIL_KEYS);
+        assert!(f.log.contains_key(&(format!("x{}", MAX_FAIL_KEYS + 49), "198.51.100.1".to_string(), Kind::Owa)));
     }
 }

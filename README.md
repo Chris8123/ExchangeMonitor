@@ -26,6 +26,9 @@
   * Anmeldung aus einem Land, das nicht als erlaubt angehakt ist
   * viele fehlgeschlagene Anmeldungen auf ein Konto oder von einer IP (z. B. Passwort-Spraying)
   * ein Benutzer mit vielen verschiedenen IP-Adressen
+  * Schwellen einstellbar, Ausnahmen für bekannte Benutzer und IPs/Netze, Hinweise quittieren
+  * Taskleiste blinkt bei neuem Hinweis, wenn das Fenster im Hintergrund ist
+* **Reiter „Fehlanmeldungen“** – alle Fehlversuche der letzten 24 h je Benutzer und IP, mit Land und Anmerkung.
 * **EWS-Zugriffe** – Mac-Outlook, Apple Mail, Programme und Skripte über Exchange Web Services, mit Zielpostfach.
   Die Nebenzugriffe von Office unter Windows werden ausgefiltert; Zugriffe per Skript (curl, PowerShell, Python …)
   erzeugen einen Hinweis.
@@ -45,14 +48,20 @@
   (mit Konto oder anonymer Relay). Quelle ist die Nachrichtenverfolgung – ohne Einrichtung beim Kunden.
 * **Nur einmal pro Server** – ein zweiter Start holt das offene Fenster nach vorn bzw. meldet,
   in welcher Sitzung und bei welchem Benutzer das Programm schon läuft.
-* **Portabel** – legt neben der exe keine Dateien an. Einstellungen (Spalten, erlaubte Länder)
+* **Einstellungen** (Zahnrad oben links) – Logordner, Erscheinungsbild, Hinweis-Schwellen, Ausnahmen,
+  Meldung und eine Übersicht aller geltenden Werte.
+* **Portabel** – legt neben der exe keine Dateien an. Einstellungen (Spalten, erlaubte Länder, Optionen)
   liegen in `%APPDATA%\Exchange-Monitor`.
 * **Läuft überall** – eigene Software-Grafik ohne GPU, DirectX oder OpenGL: auch auf Server-VMs und per RDP.
-* **Hell und dunkel** – folgt automatisch der Windows-Einstellung (Standard-App-Modus), auch im laufenden Betrieb.
+* **Hell und dunkel** – folgt der Windows-Einstellung (Standard-App-Modus) oder fest hell/dunkel in den Einstellungen.
 * **Gut lesbar** – Texte mit mindestens 4,5:1 Kontrast (auch auf farbigen Zeilen), Strg+F für die Suche.
 * **Eine einzige exe**, keine Installation, kein .NET, kein Dienst. Ändert nichts am Exchange-Server.
 
 ## Screenshots
+
+| Einstellungen | Reiter „Fehlanmeldungen“ |
+|---|---|
+| ![Einstellungen](docs/screenshots/einstellungen.png) | ![Fehlanmeldungen](docs/screenshots/fehler.png) |
 
 | Detailansicht eines Benutzers | Erlaubte Länder |
 |---|---|

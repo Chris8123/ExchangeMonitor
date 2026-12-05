@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod directory;
+mod einstellungen;
 mod dns;
 #[cfg(windows)]
 mod instanz;
@@ -120,11 +121,17 @@ const MAX_CLOCK_SKEW_SECS: i64 = 300;
 enum Ansicht {
     Verbindungen,
     Smtp,
+    Fehler,
 }
 
 #[derive(Default)]
 struct Shared {
     model: Model,
+    /// geltende Einstellungen (Schwellen/Ausnahmen werden im Lesethread gebraucht)
+    einst: einstellungen::Einstellungen,
+    /// Logordner und Nachrichtenverfolgung; bei Änderung (Zähler) liest der Thread neu ein
+    pfade: (Vec<PathBuf>, PathBuf),
+    pfade_gen: u64,
     /// Reiter „SMTP-Einlieferung“ (Nachrichtenverfolgung) – getrennt von den Verbindungen
     smtp: model::SmtpModel,
     smtp_errors: Vec<String>,
@@ -263,6 +270,47 @@ struct App {
     laender_msg: Option<(String, bool)>,
     /// Ausgeblendete Spalten (Index wie HEADERS)
     hidden_cols: [bool; HEADERS.len()],
+    /// gespeicherte Einstellungen und offenes Einstellungsfenster (Bearbeitungsstand)
+    einst: einstellungen::Einstellungen,
+    einst_edit: Option<EinstEdit>,
+    /// Pfade kommen aus der Befehlszeile (im Fenster nicht änderbar)
+    pfade_cli: bool,
+    /// quittierte Hinweise (Text) – bis zum Neustart ausgeblendet, erscheinen bei Änderung neu
+    quittiert: std::collections::HashSet<String>,
+    zeige_quittiert: bool,
+    /// zuletzt gemeldete Hinweise (None = erste Einleserunde, nicht melden)
+    gemeldet: Option<std::collections::HashSet<String>>,
+    /// Taskleiste soll blinken (wird vom Fenster-Code abgeholt)
+    aufmerksamkeit: bool,
+    fehler_filter: String,
+}
+
+/// Bearbeitungsstand im Einstellungsfenster (erst „Übernehmen“ ändert etwas).
+struct EinstEdit {
+    erscheinung: einstellungen::Erscheinung,
+    logordner: String,
+    tracking: String,
+    schwellen: einstellungen::Schwellen,
+    benutzer: String,
+    netze: String,
+    melden: bool,
+    msg: Option<(String, bool)>,
+}
+
+impl EinstEdit {
+    fn aus(e: &einstellungen::Einstellungen, dirs: &[PathBuf], tracking: &std::path::Path) -> Self {
+        let zeilen = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+        EinstEdit {
+            erscheinung: e.erscheinung,
+            logordner: zeilen(dirs),
+            tracking: tracking.display().to_string(),
+            schwellen: e.schwellen.clone(),
+            benutzer: e.ausnahmen.benutzer.join("\n"),
+            netze: e.ausnahmen.netze.iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n"),
+            melden: e.melden,
+            msg: None,
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -270,6 +318,20 @@ enum State {
     Active,
     Recent,
     Idle,
+}
+
+/// Erscheinungsbild aus den Einstellungen (System = Windows-Einstellung).
+fn erscheinung_anwenden(ctx: &egui::Context, e: einstellungen::Erscheinung) {
+    // im Debug-Build hat die Test-Vorgabe EXOUTLOOK_THEME Vorrang (Screenshots ohne Windows)
+    #[cfg(debug_assertions)]
+    if std::env::var_os("EXOUTLOOK_THEME").is_some() {
+        return;
+    }
+    ctx.set_theme(match e {
+        einstellungen::Erscheinung::System => egui::ThemePreference::System,
+        einstellungen::Erscheinung::Hell => egui::ThemePreference::Light,
+        einstellungen::Erscheinung::Dunkel => egui::ThemePreference::Dark,
+    });
 }
 
 /// Gestaltung wie sigadmin: Segoe UI, helles Thema, runde Ecken, Akzentblau.
@@ -417,6 +479,24 @@ fn abschnitt(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).small().strong().color(f().grau));
 }
 
+/// Zahnrad-Symbol als Knopf (selbst gezeichnet – nicht jede Schrift hat das Zeichen).
+fn zahnrad(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    let farbe = if resp.hovered() { f().akzent } else { f().grau };
+    let p = ui.painter();
+    let c = rect.center();
+    let st = Stroke::new(2.0, farbe);
+    // acht Zähne, Ring, Loch
+    for i in 0..8 {
+        let w = i as f32 * std::f32::consts::FRAC_PI_4;
+        let d = egui::vec2(w.cos(), w.sin());
+        p.line_segment([c + d * 5.5, c + d * 9.0], Stroke::new(3.0, farbe));
+    }
+    p.circle_stroke(c, 6.0, st);
+    p.circle_stroke(c, 2.2, Stroke::new(1.6, farbe));
+    resp
+}
+
 /// Kennzahl in der Detailansicht: große Zahl, kurze Beschriftung darunter.
 fn kennzahl(ui: &mut egui::Ui, wert: usize, text: &str, farbe: Color32) {
     Frame::new()
@@ -510,8 +590,13 @@ fn local_time(ts: i64) -> String {
 }
 
 impl App {
-    fn new(dirs: Vec<PathBuf>, tracking_dir: PathBuf, ctx: egui::Context) -> Self {
+    fn new(dirs: Vec<PathBuf>, tracking_dir: PathBuf, einst: einstellungen::Einstellungen, pfade_cli: bool, ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
+        {
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            s.einst = einst.clone();
+            s.pfade = (dirs.clone(), tracking_dir.clone());
+        }
         let allowed = geo::load_allowed_any();
         shared.lock().unwrap_or_else(|p| p.into_inner()).allowed = allowed.clone();
         // GeoIP-Datenbank prüfen und bei Bedarf herunterladen (eigener Thread, GUI bleibt bedienbar)
@@ -565,7 +650,21 @@ impl App {
             let mut tailer = Tailer::new(d, Duration::from_secs(RETENTION_SECS as u64));
             // eigene Leseinstanz, damit Fehler dieses Ordners nur im Reiter erscheinen
             let mut tracking = Tailer::new(vec![td], Duration::from_secs(RETENTION_SECS as u64));
+            let mut stand = 0u64;
             loop {
+                // Pfade im Einstellungsfenster geändert: alles neu einlesen
+                {
+                    let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
+                    if s.pfade_gen != stand {
+                        stand = s.pfade_gen;
+                        tailer = Tailer::new(s.pfade.0.clone(), Duration::from_secs(RETENTION_SECS as u64));
+                        tracking = Tailer::new(vec![s.pfade.1.clone()], Duration::from_secs(RETENTION_SECS as u64));
+                        s.model = Model::default();
+                        s.failures = Default::default();
+                        s.smtp = Default::default();
+                        s.alerts.clear();
+                    }
+                }
                 let (mut events, mut fails, mut errors) = (Vec::new(), Vec::new(), Vec::new());
                 let mut smtp = Vec::new();
                 tailer.poll(&mut events, &mut fails, &mut smtp, &mut errors);
@@ -588,14 +687,15 @@ impl App {
                     s.smtp_errors = smtp_errors;
                     s.smtp_files = tracking.file_count();
                     for f in fails.iter().filter(|f| f.ts <= n + MAX_CLOCK_SKEW_SECS) {
-                        s.failures.add(f);
+                        let aus = s.einst.ausnahmen.ip(&f.ip);
+                        s.failures.add_gefiltert(f, aus);
                     }
                     s.failures.prune(n);
                     s.model.apply_outlook_info();
                     if let Some(g) = s.geo.clone() {
                         s.model.fill_countries(&g);
                     }
-                    let alerts = model::alerts(&s.model, &s.failures, n, s.geo.as_deref(), &s.allowed);
+                    let alerts = model::alerts(&s.model, &s.failures, n, s.geo.as_deref(), &s.allowed, &s.einst.schwellen, &s.einst.ausnahmen);
                     s.alerts = alerts;
                     s.errors = errors;
                     s.files = tailer.file_count();
@@ -633,6 +733,14 @@ impl App {
             laender_suche: String::new(),
             laender_msg: None,
             hidden_cols: spalten_laden(),
+            einst,
+            einst_edit: None,
+            pfade_cli,
+            quittiert: Default::default(),
+            zeige_quittiert: false,
+            gemeldet: None,
+            aufmerksamkeit: false,
+            fehler_filter: String::new(),
         }
     }
 
@@ -732,6 +840,301 @@ impl App {
     /// Rechnername (vollständig) für eine IP, falls intern und bereits aufgelöst.
     /// Reiter „SMTP-Einlieferung“: Geräte und Programme, die per SMTP als interne Absender Mails
     /// einliefern (Nachrichtenverfolgung, letzte 24 h). Bewusst getrennt von den Verbindungen.
+    /// Reiter „Fehlanmeldungen“: alle Fehlversuche der letzten 24 h je Benutzer, IP und Typ.
+    fn fehler_view(&mut self, ui: &mut egui::Ui, now: i64) {
+        let (mut rows, geo) = {
+            let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let rows: Vec<model::FailRow> = s.failures.log.values().cloned().collect();
+            (rows, s.geo.clone())
+        };
+        let such = self.fehler_filter.to_lowercase();
+        if !such.is_empty() {
+            rows.retain(|r| r.user.contains(&such) || r.ip.contains(&such) || self.host(&r.ip).to_lowercase().contains(&such));
+        }
+        rows.sort_by(|a, b| b.last.cmp(&a.last));
+        let summe: u64 = rows.iter().map(|r| r.count).sum();
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading(RichText::new("Fehlanmeldungen").strong());
+                ui.label(RichText::new(format!("Fehlgeschlagene Anmeldungen je Benutzer und IP · letzte 24 h · {} Versuche", tausend(summe))).color(f().grau));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.fehler_filter).hint_text("Suchen: Benutzer, IP, Rechner").desired_width(260.0).margin(Margin::symmetric(10, 6)));
+            });
+        });
+        ui.add_space(14.0);
+        let aus = self.einst.ausnahmen.clone();
+        let fehler_benutzer = self.einst.schwellen.fehler_benutzer as u64;
+        karte(ui, 12, |ui| {
+            if rows.is_empty() {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new("Keine Fehlanmeldungen in den letzten 24 Stunden.").color(f().grau)));
+                ui.add_space(8.0);
+                return;
+            }
+            egui::ScrollArea::horizontal().id_salt("fehler_h").show(ui, |ui| {
+                let max_h = (ui.available_height() - 50.0).max(120.0);
+                TableBuilder::new(ui)
+                    .id_salt("fehler_tabelle")
+                    .striped(true)
+                    // Platz für den Erklärtext darunter lassen
+                    .max_scroll_height(max_h)
+                    .resizable(true)
+                    .auto_shrink([false, true])
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(150.0))
+                    .column(Column::initial(120.0))
+                    .column(Column::initial(110.0))
+                    .column(Column::initial(110.0))
+                    .column(Column::initial(70.0))
+                    .column(Column::initial(70.0))
+                    .column(Column::initial(110.0))
+                    .column(Column::initial(100.0))
+                    .column(Column::remainder().at_least(120.0))
+                    .header(28.0, |mut h| {
+                        for t in ["Benutzer", "IP-Adresse", "Rechner", "Land", "Typ", "Versuche", "Erstmals", "Zuletzt", "Anmerkung"] {
+                            h.col(|ui| {
+                                ui.label(RichText::new(t).color(f().grau));
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(28.0, rows.len(), |mut row| {
+                            let r = &rows[row.index()];
+                            let host = self.host(&r.ip);
+                            let intern = r.ip.parse::<std::net::IpAddr>().is_ok_and(|a| dns::is_internal(&a));
+                            let land = geo.as_deref().and_then(|g| g.country(&r.ip));
+                            let fremd = !r.via_app && land.as_ref().is_some_and(|c| !self.allowed.contains(&c.code));
+                            let land = match land {
+                                Some(c) => c.name,
+                                None if intern => "intern".into(),
+                                None => "–".into(),
+                            };
+                            let anm = if aus.benutzer(&r.user) || aus.ip(&r.ip) {
+                                "Ausnahme"
+                            } else if r.via_app {
+                                "Outlook-App (Microsoft-Cloud)"
+                            } else {
+                                ""
+                            };
+                            let zellen = [
+                                r.user.clone(),
+                                r.ip.clone(),
+                                if host.is_empty() { "–".into() } else { dns::short(&host).to_string() },
+                                land,
+                                r.kind.label().to_string(),
+                                tausend(r.count),
+                                local_time(r.first),
+                                ago(now - r.last),
+                                if anm.is_empty() { "–".into() } else { anm.to_string() },
+                            ];
+                            for (i, z) in zellen.into_iter().enumerate() {
+                                let (_, resp) = row.col(|ui| {
+                                    let mut t = RichText::new(&z);
+                                    if i == 0 {
+                                        t = t.strong();
+                                    }
+                                    if (i == 3 && fremd) || (i == 5 && r.count >= fehler_benutzer) {
+                                        t = t.color(f().rot_text);
+                                    }
+                                    if i == 8 && anm == "Ausnahme" {
+                                        t = t.color(f().grau);
+                                    }
+                                    ui.add(egui::Label::new(t).truncate().selectable(false));
+                                });
+                                match i {
+                                    2 if !host.is_empty() => {
+                                        resp.on_hover_text(&host);
+                                    }
+                                    7 => {
+                                        resp.on_hover_text(local_time(r.last));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Fehlversuche von ausgenommenen Benutzern/IPs erscheinen hier, erzeugen aber keine Hinweise. Rot: Land nicht erlaubt bzw. Versuche ab der Hinweis-Schwelle.").size(10.5).color(f().grau));
+    }
+
+    /// Einstellungen: Erscheinungsbild, Ordner, Hinweis-Schwellen, Ausnahmen, Meldung – und eine
+    /// Übersicht der aktuell geltenden Werte. Erst „Übernehmen“ ändert und speichert.
+    fn einstellungen_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.einst_edit.take() else { return };
+        let mut offen = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut fenster_offen = true;
+        let mut uebernehmen = false;
+        let (geo_lang, dir_lang, files) = {
+            let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            (geo::status_line(s.geo.as_deref(), now()), s.dir_status.1.clone(), s.files)
+        };
+        egui::Window::new(RichText::new("Einstellungen").size(18.0).strong())
+            .id(egui::Id::unique("einstellungen"))
+            .open(&mut fenster_offen)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::same(18)))
+            // feste Größe passend zum Bildschirm: Knöpfe unten immer sichtbar, Inhalt scrollt
+            .fixed_size([620.0, (ctx.content_rect().height() - 140.0).clamp(300.0, 760.0)])
+            .show(ctx, |ui| {
+                egui::Panel::bottom("einst_knoepfe").frame(Frame::new().inner_margin(Margin { top: 10, ..Default::default() })).show(ui, |ui| {
+                    if let Some((m, fehler)) = &ed.msg {
+                        ui.label(RichText::new(m).color(if *fehler { f().rot_text } else { f().gruen_text }));
+                    }
+                    ui.horizontal(|ui| {
+                        // Hauptknopf in Akzentfarbe, aber nicht über die ganze Breite (sonst fehlt „Abbrechen“)
+                        let haupt = egui::Button::new(RichText::new("Übernehmen und speichern").color(Color32::WHITE)).fill(f().akzent).stroke(Stroke::NONE);
+                        if ui.add_sized([220.0, 32.0], haupt).clicked() {
+                            uebernehmen = true;
+                        }
+                        if ui.add_sized([110.0, 32.0], egui::Button::new("Abbrechen")).clicked() {
+                            offen = false;
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    abschnitt(ui, "ERSCHEINUNGSBILD");
+                    ui.horizontal(|ui| {
+                        use einstellungen::Erscheinung::*;
+                        for (w, t) in [(System, "Wie Windows"), (Hell, "Hell"), (Dunkel, "Dunkel")] {
+                            ui.radio_value(&mut ed.erscheinung, w, t);
+                        }
+                    });
+
+                    abschnitt(ui, "LOGORDNER (EINER JE ZEILE)");
+                    ui.add_enabled_ui(!self.pfade_cli, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut ed.logordner).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                        ui.label(RichText::new("Nachrichtenverfolgung (Reiter SMTP-Einlieferung)").size(12.0).color(f().grau));
+                        ui.add(egui::TextEdit::singleline(&mut ed.tracking).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                        if ui.button("Standardordner von Exchange einsetzen").clicked() {
+                            ed.logordner = default_dirs().iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                            ed.tracking = default_tracking_dir().display().to_string();
+                        }
+                    });
+                    if self.pfade_cli {
+                        ui.label(RichText::new("Die Ordner sind per Befehlszeile (--log-dir/--tracking-dir) festgelegt und hier nicht änderbar.").size(12.0).color(f().orange_text));
+                    } else {
+                        // Status je Ordner: vorhanden oder nicht
+                        for l in ed.logordner.lines().chain(std::iter::once(ed.tracking.as_str())).map(str::trim).filter(|l| !l.is_empty()) {
+                            let da = std::path::Path::new(l).is_dir();
+                            let (zeichen, farbe) = if da { ("vorhanden", f().gruen_text) } else { ("nicht gefunden", f().rot_text) };
+                            ui.add(egui::Label::new(RichText::new(format!("{zeichen}:  {l}")).size(11.0).color(farbe)).truncate());
+                        }
+                    }
+
+                    abschnitt(ui, "HINWEISE AB (JE 60 MINUTEN)");
+                    egui::Grid::new("schwellen").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                        let zahl = |ui: &mut egui::Ui, text: &str, wert: &mut usize| {
+                            ui.label(text);
+                            ui.add(egui::DragValue::new(wert).range(einstellungen::SCHWELLE_MIN..=einstellungen::SCHWELLE_MAX));
+                            ui.end_row();
+                        };
+                        zahl(ui, "Fehlanmeldungen je Benutzer", &mut ed.schwellen.fehler_benutzer);
+                        zahl(ui, "Fehlanmeldungen je IP", &mut ed.schwellen.fehler_ip);
+                        zahl(ui, "verschiedene IPs je Benutzer", &mut ed.schwellen.ips_je_benutzer);
+                        zahl(ui, "Konten je IP mit Outlook-App-Kennung", &mut ed.schwellen.spray_konten);
+                    });
+                    if ui.small_button("Voreinstellung").clicked() {
+                        ed.schwellen = einstellungen::Schwellen::default();
+                    }
+
+                    abschnitt(ui, "AUSNAHMEN (KEINE HINWEISE)");
+                    ui.columns(2, |c| {
+                        c[0].label(RichText::new("Benutzer, einer je Zeile").size(12.0).color(f().grau));
+                        c[0].add(egui::TextEdit::multiline(&mut ed.benutzer).desired_rows(4).hint_text("z. B. svc-scan").desired_width(f32::INFINITY));
+                        c[1].label(RichText::new("IPs oder Netze, eins je Zeile").size(12.0).color(f().grau));
+                        c[1].add(egui::TextEdit::multiline(&mut ed.netze).desired_rows(4).hint_text("z. B. 203.0.113.10\n192.168.50.0/24").desired_width(f32::INFINITY));
+                    });
+
+                    abschnitt(ui, "MELDUNG");
+                    ui.checkbox(&mut ed.melden, "Taskleiste blinkt bei neuem Hinweis (wenn das Fenster im Hintergrund ist)");
+
+                    abschnitt(ui, "AKTUELLER STAND");
+                    egui::Grid::new("stand").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                        let zeile = |ui: &mut egui::Ui, k: &str, v: String| {
+                            ui.label(RichText::new(k).color(f().grau));
+                            ui.add(egui::Label::new(v).wrap());
+                            ui.end_row();
+                        };
+                        zeile(ui, "Version", format!("{} · nur einmal pro Server", env!("CARGO_PKG_VERSION")));
+                        zeile(ui, "Einstellungen", einstellungen::Einstellungen::pfad().display().to_string());
+                        zeile(ui, "Programm", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
+                        zeile(ui, "Gelesene Logordner", format!("{} Ordner, {} Dateien{}", self.dirs.len(), files, if self.pfade_cli { " (Befehlszeile)" } else { "" }));
+                        zeile(ui, "Nachrichtenverfolgung", self.tracking_dir.display().to_string());
+                        zeile(ui, "Active Directory", dir_lang.replace('\n', " "));
+                        zeile(ui, "GeoIP", geo_lang.clone());
+                        let mut l: Vec<&String> = self.allowed.iter().collect();
+                        l.sort();
+                        zeile(ui, "Erlaubte Länder", l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+                        let aus: Vec<&str> = HEADERS.iter().enumerate().filter(|(i, _)| self.hidden_cols[*i]).map(|(_, h)| *h).collect();
+                        zeile(ui, "Ausgeblendete Spalten", if aus.is_empty() { "keine".into() } else { aus.join(", ") });
+                    });
+                });
+            });
+        offen &= fenster_offen;
+        if uebernehmen {
+            match self.einstellungen_uebernehmen(ctx, &ed) {
+                Ok(()) => offen = false,
+                Err(m) => ed.msg = Some((m, true)),
+            }
+        }
+        if offen {
+            self.einst_edit = Some(ed);
+        }
+    }
+
+    /// Prüft die Eingaben, speichert und wendet sie sofort an.
+    fn einstellungen_uebernehmen(&mut self, ctx: &egui::Context, ed: &EinstEdit) -> Result<(), String> {
+        let (dirs, falsch) = einstellungen::pfade_aus(&ed.logordner);
+        if !falsch.is_empty() {
+            return Err(format!("Ungültiger Ordner (vollständiger Pfad nötig): {}", falsch.join(", ")));
+        }
+        let tracking = match ed.tracking.trim() {
+            "" => default_tracking_dir(),
+            t => einstellungen::pfad_ok(t).ok_or_else(|| format!("Ungültiger Ordner der Nachrichtenverfolgung: {}", parse::sanitize(t)))?,
+        };
+        let (netze, falsch) = einstellungen::Ausnahmen::netze_aus(&ed.netze);
+        if !falsch.is_empty() {
+            return Err(format!("Ungültige IP bzw. Netz: {}", falsch.join(", ")));
+        }
+        let dirs = if dirs.is_empty() { default_dirs() } else { dirs };
+        let neu = einstellungen::Einstellungen {
+            erscheinung: ed.erscheinung,
+            // Standardordner nicht festschreiben – sie folgen dann dem Exchange-Installationspfad
+            log_dirs: if self.pfade_cli || dirs == default_dirs() { self.einst.log_dirs.clone() } else { dirs.clone() },
+            tracking_dir: if self.pfade_cli {
+                self.einst.tracking_dir.clone()
+            } else if tracking == default_tracking_dir() {
+                None
+            } else {
+                Some(tracking.clone())
+            },
+            schwellen: ed.schwellen.clone(),
+            ausnahmen: einstellungen::Ausnahmen { benutzer: einstellungen::Ausnahmen::benutzer_aus(&ed.benutzer), netze },
+            melden: ed.melden,
+        };
+        neu.speichern().map_err(|e| format!("Speichern fehlgeschlagen ({}): {e}", einstellungen::Einstellungen::pfad().display()))?;
+        erscheinung_anwenden(ctx, neu.erscheinung);
+        let mut s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.einst = neu.clone();
+        if !self.pfade_cli && (dirs != self.dirs || tracking != self.tracking_dir) {
+            self.dirs = dirs.clone();
+            self.tracking_dir = tracking.clone();
+            s.pfade = (dirs, tracking);
+            s.pfade_gen += 1;
+        }
+        drop(s);
+        self.einst = neu;
+        Ok(())
+    }
+
     fn smtp_view(&mut self, ui: &mut egui::Ui, now: i64, dir: Option<&directory::Directory>) {
         let (mut rows, errors, files, geo) = {
             let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -779,9 +1182,12 @@ impl App {
             }
             let fett = [false, false, false, true, false, false, false, false, false, false];
             egui::ScrollArea::horizontal().id_salt("smtp_h").show(ui, |ui| {
+                let max_h = (ui.available_height() - 50.0).max(120.0);
             TableBuilder::new(ui)
                 .id_salt("smtp_tabelle")
                 .striped(true)
+                    // Platz für den Erklärtext darunter lassen
+                    .max_scroll_height(max_h)
                 .resizable(true)
                 .auto_shrink([false, true])
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -1178,12 +1584,14 @@ impl App {
                 // bei kleinem Fenster nie die Knöpfe; der obere Teil scrollt dann.
                 egui::Panel::bottom("nav_fuss").frame(Frame::new().inner_margin(Margin { top: 10, ..Default::default() })).show(ui, |ui| {
                     // Zusatzansicht bewusst unauffällig als kleiner Link – aber immer sichtbar
-                    let (link, ziel, tipp) = match self.ansicht {
-                        Ansicht::Verbindungen => ("SMTP-Einlieferung »", Ansicht::Smtp, "Geräte und Programme, die per SMTP Mails einliefern (z. B. Kopierer)"),
-                        Ansicht::Smtp => ("« Verbindungen", Ansicht::Verbindungen, "Zurück zur Hauptansicht"),
-                    };
-                    if ui.link(RichText::new(link).size(12.0)).on_hover_text(tipp).clicked() {
-                        self.ansicht = ziel;
+                    for (ziel, link, tipp) in [
+                        (Ansicht::Verbindungen, "« Verbindungen", "Zurück zur Hauptansicht"),
+                        (Ansicht::Fehler, "Fehlanmeldungen »", "Alle fehlgeschlagenen Anmeldungen der letzten 24 h je Benutzer und IP"),
+                        (Ansicht::Smtp, "SMTP-Einlieferung »", "Geräte und Programme, die per SMTP Mails einliefern (z. B. Kopierer)"),
+                    ] {
+                        if ziel != self.ansicht && ui.link(RichText::new(link).size(12.0)).on_hover_text(tipp).clicked() {
+                            self.ansicht = ziel;
+                        }
                     }
                     ui.add_space(6.0);
                     // je eine kurze Zeile, Einzelheiten beim Überfahren
@@ -1201,7 +1609,14 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     // etwas engere Zeilenabstände als im Hauptbereich (Bildlauf nur noch bei sehr kleinen Fenstern)
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.label(RichText::new("Exchange-Monitor").size(22.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Exchange-Monitor").size(22.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if zahnrad(ui).on_hover_text("Einstellungen").clicked() {
+                                self.einst_edit = Some(EinstEdit::aus(&self.einst, &self.dirs, &self.tracking_dir));
+                            }
+                        });
+                    });
                     ui.label(RichText::new("Verbindungen live").color(f().grau));
                     ui.add_space(8.0);
 
@@ -1291,6 +1706,10 @@ impl App {
                 self.smtp_view(ui, now, dir.as_deref());
                 return;
             }
+            if self.ansicht == Ansicht::Fehler {
+                self.fehler_view(ui, now);
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.heading(RichText::new("Verbindungen").strong());
@@ -1342,7 +1761,8 @@ impl App {
                         neu = Some(if nur { [true; 4] } else { einzeln });
                     }
                 }
-                kachel(ui, w, alerts.len(), "Hinweise", f().rot, None, "");
+                let offen = alerts.iter().filter(|a| !self.quittiert.contains(&a.text)).count();
+                kachel(ui, w, offen, "Hinweise", f().rot, None, "");
                 if let Some([o, ow, m, e]) = neu {
                     (self.show_outlook, self.show_owa, self.show_mobile, self.show_ews) = (o, ow, m, e);
                 }
@@ -1361,6 +1781,28 @@ impl App {
                 ui.add_space(6.0);
             }
 
+            // Neue Hinweise melden (Taskleiste blinkt) – nicht in der ersten Einleserunde
+            if last_poll > 0 {
+                let jetzt: std::collections::HashSet<String> = alerts.iter().map(|a| a.text.clone()).collect();
+                if let Some(alt) = &self.gemeldet {
+                    if self.einst.melden && jetzt.iter().any(|t| !alt.contains(t) && !self.quittiert.contains(t)) {
+                        self.aufmerksamkeit = true;
+                    }
+                }
+                self.gemeldet = Some(jetzt);
+            }
+            // quittierte ausblenden (erscheinen wieder, wenn sich der Text ändert, z. B. mehr Fehlversuche)
+            let n_quitt = alerts.iter().filter(|a| self.quittiert.contains(&a.text)).count();
+            let alerts: Vec<model::Alert> = alerts.iter().filter(|a| self.zeige_quittiert || !self.quittiert.contains(&a.text)).cloned().collect();
+            if n_quitt > 0 && alerts.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{n_quitt} quittierte Hinweise")).size(12.0).color(f().grau));
+                    if ui.link(RichText::new("einblenden").size(12.0)).clicked() {
+                        self.zeige_quittiert = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
             if !alerts.is_empty() {
                 Frame::new()
                     .fill(f().rot.gamma_multiply(0.08))
@@ -1375,11 +1817,30 @@ impl App {
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
                                     for a in alerts.iter().take(50) {
-                                        let r = ui.add(egui::Label::new(RichText::new(&a.text).color(f().rot_text)).sense(egui::Sense::click()));
-                                        if let Some(u) = &a.user {
-                                            if r.on_hover_text("Doppelklick: Details").double_clicked() {
-                                                self.detail = Some(u.clone());
+                                        let q = self.quittiert.contains(&a.text);
+                                        ui.horizontal(|ui| {
+                                            let knopf = if q { "wieder zeigen" } else { "quittieren" };
+                                            let tipp = if q { "Hinweis wieder normal anzeigen" } else { "Bis zum Neustart ausblenden – erscheint wieder, wenn er sich ändert" };
+                                            if ui.add(egui::Button::new(RichText::new(knopf).size(11.0)).small()).on_hover_text(tipp).clicked() {
+                                                if q {
+                                                    self.quittiert.remove(&a.text);
+                                                } else {
+                                                    self.quittiert.insert(a.text.clone());
+                                                }
                                             }
+                                            let farbe = if q { f().grau } else { f().rot_text };
+                                            let r = ui.add(egui::Label::new(RichText::new(&a.text).color(farbe)).sense(egui::Sense::click()));
+                                            if let Some(u) = &a.user {
+                                                if r.on_hover_text("Doppelklick: Details").double_clicked() {
+                                                    self.detail = Some(u.clone());
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if n_quitt > 0 {
+                                        let t = if self.zeige_quittiert { "quittierte ausblenden".to_string() } else { format!("{n_quitt} quittierte einblenden") };
+                                        if ui.link(RichText::new(t).size(11.0)).clicked() {
+                                            self.zeige_quittiert = !self.zeige_quittiert;
                                         }
                                     }
                                 });
@@ -1587,6 +2048,7 @@ impl App {
         self.detail_window(ui.ctx(), now);
         self.geo_window(ui.ctx());
         self.laender_window(ui.ctx());
+        self.einstellungen_window(ui.ctx());
     }
 
     /// Auswahl der Länder, aus denen Anmeldungen als normal gelten.
@@ -1829,7 +2291,8 @@ fn default_tracking_dir() -> PathBuf {
         .join("MessageTracking")
 }
 
-fn parse_args() -> Result<(Vec<PathBuf>, PathBuf), String> {
+/// Pfade aus der Befehlszeile (leer bzw. None = nicht angegeben).
+fn parse_args() -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
     let mut dirs = Vec::new();
     let mut tracking = None;
     let mut args = std::env::args_os().skip(1);
@@ -1851,10 +2314,7 @@ fn parse_args() -> Result<(Vec<PathBuf>, PathBuf), String> {
             }
         }
     }
-    if dirs.is_empty() {
-        dirs = default_dirs();
-    }
-    Ok((dirs, tracking.unwrap_or_else(default_tracking_dir)))
+    Ok((dirs, tracking))
 }
 
 #[cfg(windows)]
@@ -1944,6 +2404,10 @@ impl Runner {
         let raw = state.take_egui_input(window);
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| app.ui(ui));
+        // neuer Hinweis: Taskleisten-Symbol blinkt (nur wenn das Fenster nicht vorn ist)
+        if std::mem::take(&mut app.aufmerksamkeit) && !window.has_focus() {
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
         state.handle_platform_output(window, out.platform_output);
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
@@ -2031,7 +2495,7 @@ fn main() {
         }
     }
 
-    let (dirs, tracking_dir) = match parse_args() {
+    let (cli_dirs, cli_tracking) = match parse_args() {
         Ok(d) => d,
         Err(e) => {
             fail(&e);
@@ -2046,10 +2510,22 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Pfade: Befehlszeile vor gespeicherten Einstellungen vor Exchange-Standard
+    let einst = einstellungen::Einstellungen::laden();
+    let pfade_cli = !cli_dirs.is_empty() || cli_tracking.is_some();
+    let dirs = if !cli_dirs.is_empty() {
+        cli_dirs
+    } else if !einst.log_dirs.is_empty() {
+        einst.log_dirs.clone()
+    } else {
+        default_dirs()
+    };
+    let tracking_dir = cli_tracking.or_else(|| einst.tracking_dir.clone()).unwrap_or_else(default_tracking_dir);
     let ctx = egui::Context::default();
     stil(&ctx);
+    erscheinung_anwenden(&ctx, einst.erscheinung);
     let mut runner = Runner {
-        app: App::new(dirs, tracking_dir, ctx.clone()),
+        app: App::new(dirs, tracking_dir, einst, pfade_cli, ctx.clone()),
         ctx,
         window: None,
         state: None,
