@@ -36,7 +36,9 @@ const MIN_MMDB: usize = 1024;
 static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/geoip.mmdb"));
 
 pub struct Geo {
-    reader: maxminddb::Reader<Vec<u8>>,
+    /// Eingebettete Datenbank wird direkt aus der exe gelesen (keine Kopie im Speicher),
+    /// heruntergeladene bzw. von Hand abgelegte liegt als eigene Kopie vor.
+    reader: maxminddb::Reader<std::borrow::Cow<'static, [u8]>>,
     /// Erstellungsdatum der Datenbank (Unix-Zeit)
     pub build_epoch: i64,
 }
@@ -59,7 +61,8 @@ impl Country {
 
 impl Geo {
     /// Prüft und öffnet eine Datenbank. Die Datei gilt als nicht vertrauenswürdig.
-    pub fn from_bytes(buf: Vec<u8>) -> Result<Geo, String> {
+    pub fn from_bytes(buf: impl Into<std::borrow::Cow<'static, [u8]>>) -> Result<Geo, String> {
+        let buf = buf.into();
         if buf.len() < MIN_MMDB && !cfg!(test) {
             return Err(crate::sprache::t("Datei zu klein", "file too small").into());
         }
@@ -260,8 +263,8 @@ pub fn ensure(now: i64, on_download: impl FnOnce(&str)) -> Outcome {
     ensure_from(EMBEDDED, &db_path(), now, &base_url(), on_download)
 }
 
-fn ensure_from(embedded: &[u8], manual: &Path, now: i64, base: &str, on_download: impl FnOnce(&str)) -> Outcome {
-    let eingebettet = (!embedded.is_empty()).then(|| Geo::from_bytes(embedded.to_vec()).ok()).flatten();
+fn ensure_from(embedded: &'static [u8], manual: &Path, now: i64, base: &str, on_download: impl FnOnce(&str)) -> Outcome {
+    let eingebettet = (!embedded.is_empty()).then(|| Geo::from_bytes(embedded).ok()).flatten();
     let datei = manual.exists().then(|| load_file(manual).ok()).flatten();
     // die neuere von beiden verwenden
     let vorhanden = match (eingebettet, datei) {
@@ -386,7 +389,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("exoutlook-geo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let g = Geo::from_bytes(test_db()).unwrap();
-        let o = ensure_from(&test_db(), &dir.join(FILE_NAME), g.build_epoch + 86_400, "http://127.0.0.1:9", |_| {
+        let o = ensure_from(test_db().leak(), &dir.join(FILE_NAME), g.build_epoch + 86_400, "http://127.0.0.1:9", |_| {
             panic!("kein Download erwartet")
         });
         assert!(o.geo.is_some() && o.message.is_none() && !o.error);

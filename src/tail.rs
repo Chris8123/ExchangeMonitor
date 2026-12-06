@@ -11,6 +11,12 @@ use std::time::{Duration, SystemTime};
 const INITIAL_TAIL: u64 = 8 * 1024 * 1024;
 /// Höchstens so viele Bytes pro Datei und Durchlauf (GUI bleibt bedienbar).
 const MAX_READ_PER_POLL: u64 = 16 * 1024 * 1024;
+/// Höchstens so viele Bytes über alle Dateien je Durchlauf. Begrenzt den Speicher beim Start:
+/// statt alle Logs auf einmal einzulesen (und alle Ereignisse gleichzeitig im Speicher zu halten),
+/// kommen sie in Portionen; der Lesethread holt den Rest ohne Pause nach.
+const MAX_READ_PER_ROUND: u64 = 24 * 1024 * 1024;
+/// Lesepuffer je Portion (wird wiederverwendet statt je Datei neu angelegt)
+const CHUNK: usize = 1024 * 1024;
 /// Längere Zeilen werden verworfen (Schutz vor Speicherverbrauch).
 pub const MAX_LINE: usize = 64 * 1024;
 /// Größe des Bereichs, in dem der Dateikopf ("#Fields:") gesucht wird.
@@ -31,6 +37,7 @@ pub struct Tailer {
     files: HashMap<PathBuf, FileState>,
     max_age: Duration,
     pub stats: Stats,
+    buf: Vec<u8>,
 }
 
 /// Zähler für die Statuszeile (Diagnose, wenn nichts erkannt wird).
@@ -42,7 +49,7 @@ pub struct Stats {
 
 impl Tailer {
     pub fn new(dirs: Vec<PathBuf>, max_age: Duration) -> Self {
-        Tailer { dirs, files: HashMap::new(), max_age, stats: Stats::default() }
+        Tailer { dirs, files: HashMap::new(), max_age, stats: Stats::default(), buf: Vec::new() }
     }
 
     pub fn file_count(&self) -> usize {
@@ -54,8 +61,9 @@ impl Tailer {
         self.files.values().filter(|f| f.cols.is_none()).count()
     }
 
-    /// Liest alle neuen Zeilen. Fehler werden gesammelt, nicht abgebrochen.
-    pub fn poll(&mut self, out: &mut Vec<Event>, failures: &mut Vec<Failure>, smtp: &mut Vec<SmtpEvent>, errors: &mut Vec<String>) {
+    /// Liest neue Zeilen (höchstens MAX_READ_PER_ROUND Bytes). Fehler werden gesammelt, nicht
+    /// abgebrochen. Rückgabe: true, wenn noch ungelesene Daten warten.
+    pub fn poll(&mut self, out: &mut Vec<Event>, failures: &mut Vec<Failure>, smtp: &mut Vec<SmtpEvent>, errors: &mut Vec<String>) -> bool {
         let mut seen = Vec::new();
         for dir in self.dirs.clone() {
             match recent_logs(&dir, self.max_age) {
@@ -63,7 +71,10 @@ impl Tailer {
                 Err(e) => errors.push(format!("{}: {}", dir.display(), describe(&e))),
             }
         }
-        self.files.retain(|p, _| seen.contains(p));
+        let seen_set: std::collections::HashSet<&PathBuf> = seen.iter().collect();
+        self.files.retain(|p, _| seen_set.contains(p));
+        let mut budget = MAX_READ_PER_ROUND;
+        let mut mehr = false;
         for path in seen {
             let st = self.files.entry(path.clone()).or_insert_with(|| FileState {
                 offset: u64::MAX, // Marker: neu
@@ -71,10 +82,12 @@ impl Tailer {
                 partial: Vec::new(),
                 skipping: false,
             });
-            if let Err(e) = read_new(&path, st, out, failures, smtp, &mut self.stats) {
-                errors.push(format!("{}: {}", path.display(), describe(&e)));
+            match read_new(&path, st, out, failures, smtp, &mut self.stats, &mut budget, &mut self.buf) {
+                Ok(m) => mehr |= m,
+                Err(e) => errors.push(format!("{}: {}", path.display(), describe(&e))),
             }
         }
+        mehr
     }
 }
 
@@ -135,7 +148,18 @@ fn read_header(f: &mut File) -> std::io::Result<Option<Columns>> {
         .find_map(|l| Columns::from_fields_line(l.trim_end_matches('\r'))))
 }
 
-fn read_new(path: &Path, st: &mut FileState, out: &mut Vec<Event>, failures: &mut Vec<Failure>, smtp: &mut Vec<SmtpEvent>, stats: &mut Stats) -> std::io::Result<()> {
+/// Rückgabe: true, wenn in dieser Datei noch ungelesene Daten liegen.
+#[allow(clippy::too_many_arguments)]
+fn read_new(
+    path: &Path,
+    st: &mut FileState,
+    out: &mut Vec<Event>,
+    failures: &mut Vec<Failure>,
+    smtp: &mut Vec<SmtpEvent>,
+    stats: &mut Stats,
+    budget: &mut u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     // Rust öffnet unter Windows mit FILE_SHARE_READ|WRITE|DELETE,
     // Exchange kann also ungestört weiter in die Datei schreiben.
     let mut f = File::open(path)?;
@@ -154,14 +178,33 @@ fn read_new(path: &Path, st: &mut FileState, out: &mut Vec<Event>, failures: &mu
         }
     }
     if len == st.offset {
-        return Ok(());
+        return Ok(false);
     }
-    let want = (len - st.offset).min(MAX_READ_PER_POLL);
+    let want = (len - st.offset).min(MAX_READ_PER_POLL).min(*budget);
+    if want == 0 {
+        return Ok(true);
+    }
     f.seek(SeekFrom::Start(st.offset))?;
-    let mut buf = Vec::with_capacity(want as usize);
-    f.take(want).read_to_end(&mut buf)?;
-    st.offset += buf.len() as u64;
+    let mut f = f.take(want);
+    loop {
+        // in Portionen lesen und verarbeiten – der Puffer bleibt klein und wird wiederverwendet
+        buf.clear();
+        let n = (&mut f).take(CHUNK as u64).read_to_end(buf)?;
+        if n == 0 {
+            break;
+        }
+        st.offset += n as u64;
+        *budget -= n as u64;
+        zeilen(st, buf, out, failures, smtp, stats);
+    }
+    if buf.capacity() > 2 * CHUNK {
+        *buf = Vec::new();
+    }
+    Ok(st.offset < len)
+}
 
+/// Zerlegt gelesene Bytes in Zeilen; angefangene Zeilen bleiben in `st.partial`.
+fn zeilen(st: &mut FileState, buf: &[u8], out: &mut Vec<Event>, failures: &mut Vec<Failure>, smtp: &mut Vec<SmtpEvent>, stats: &mut Stats) {
     let mut start = 0;
     for (i, &b) in buf.iter().enumerate() {
         if b != b'\n' {
@@ -194,7 +237,6 @@ fn read_new(path: &Path, st: &mut FileState, out: &mut Vec<Event>, failures: &mu
             st.partial.extend_from_slice(rest);
         }
     }
-    Ok(())
 }
 
 fn handle_line(st: &mut FileState, out: &mut Vec<Event>, failures: &mut Vec<Failure>, smtp: &mut Vec<SmtpEvent>) -> bool {
@@ -312,6 +354,27 @@ mod tests {
         t.poll(&mut ev, &mut Vec::new(), &mut Vec::new(), &mut er);
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].ip, "10.0.0.9");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grosse_logs_in_portionen() {
+        // 4 Dateien à ~7 MB: mehr als eine Leserunde erlaubt -> mehrere Runden, keine Zeile fehlt
+        let d = tmpdir("portion");
+        let zeile = "2026-11-29T16:00:00Z,/cn=a,OUTLOOK.EXE,Cached,10.0.0.1,X\n";
+        let n = 7 * 1024 * 1024 / zeile.len();
+        for k in 0..4 {
+            std::fs::write(d.join(format!("{k}.log")), format!("{HDR}{}", zeile.repeat(n))).unwrap();
+        }
+        let mut t = Tailer::new(vec![d.clone()], Duration::from_secs(3600));
+        let (mut ev, mut er) = (vec![], vec![]);
+        let mut runden = 0;
+        while t.poll(&mut ev, &mut Vec::new(), &mut Vec::new(), &mut er) {
+            runden += 1;
+            assert!(runden < 10);
+        }
+        assert_eq!(runden, 1);
+        assert_eq!(ev.len(), 4 * n);
         let _ = std::fs::remove_dir_all(&d);
     }
 

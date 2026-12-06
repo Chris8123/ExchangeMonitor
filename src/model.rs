@@ -102,7 +102,8 @@ pub struct Conn {
     pub last_seen: i64,
     pub hits: u64,
     /// Land der IP (nur externe IPs, sobald die GeoIP-Datenbank geladen ist)
-    pub country: Option<Country>,
+    /// geteilt: alle Verbindungen aus demselben Land zeigen auf einen Eintrag
+    pub country: Option<std::sync::Arc<Country>>,
     pub country_checked: bool,
     /// Geöffnete Postfächer (eigenes und fremde), neuestes zuerst nicht garantiert
     pub mailboxes: Vec<MbAccess>,
@@ -134,6 +135,10 @@ pub struct Model {
     pub outlook_info: HashMap<String, (String, String)>,
     /// Schlüssel: Zugriffsart, Benutzer, IP
     pub conns: HashMap<(Kind, String, String), Conn>,
+    /// Länder, auf die die Verbindungen verweisen (höchstens ~250)
+    laender: HashMap<String, std::sync::Arc<Country>>,
+    /// seit dem letzten prune() kam mindestens eine neue Verbindung dazu
+    neu_eingefuegt: bool,
 }
 
 impl Model {
@@ -152,7 +157,10 @@ impl Model {
     /// Ergänzt das Land für noch nicht geprüfte Verbindungen.
     pub fn fill_countries(&mut self, geo: &Geo) {
         for c in self.conns.values_mut().filter(|c| !c.country_checked) {
-            c.country = geo.country(&c.ip);
+            c.country = geo.country(&c.ip).map(|cc| {
+                let laender = &mut self.laender;
+                laender.entry(cc.code.clone()).or_insert_with(|| std::sync::Arc::new(cc)).clone()
+            });
             c.country_checked = true;
         }
     }
@@ -195,6 +203,7 @@ impl Model {
         }
         let mut mailboxes = Vec::new();
         note_mailbox(&mut mailboxes, e.mailbox, e.ts);
+        self.neu_eingefuegt = true;
         self.conns.insert(
             key,
             Conn {
@@ -219,6 +228,11 @@ impl Model {
     /// Entfernt alles, was älter als `retention_secs` ist, und hält die Größe begrenzt.
     pub fn prune(&mut self, now: i64, retention_secs: i64) {
         self.conns.retain(|_, c| now - c.last_seen <= retention_secs);
+        // Obergrenzen nur prüfen, wenn seit dem letzten Mal Verbindungen dazugekommen sind
+        // (spart bei ruhigem Betrieb das Gruppieren aller Einträge alle 2 Sekunden)
+        if !std::mem::take(&mut self.neu_eingefuegt) {
+            return;
+        }
         let mut per_user: HashMap<(Kind, &str), Vec<(i64, &(Kind, String, String))>> = HashMap::new();
         for (k, c) in &self.conns {
             per_user.entry((k.0, k.1.as_str())).or_default().push((c.last_seen, k));
@@ -246,6 +260,12 @@ impl Model {
                 }
             }
         }
+        // Die Tabelle wächst beim Einlesen großer Schübe kurz über die Obergrenze; danach den
+        // ungenutzten Platz zurückgeben (sonst bleibt ein Vielfaches des Bedarfs belegt)
+        if self.conns.capacity() > 2 * self.conns.len() + 1024 {
+            self.conns.shrink_to_fit();
+        }
+
     }
 }
 
@@ -527,6 +547,25 @@ mod tests {
         m.prune(1000, 10_000);
         assert_eq!(m.conns.len(), MAX_IPS_PER_USER + 1);
         assert!(m.conns.contains_key(&(Kind::Outlook, "/cn=echt".into(), "10.0.0.1".into())));
+    }
+
+    #[test]
+    fn obergrenze_auch_ueber_mehrere_runden() {
+        // prune() prüft die Obergrenzen nur nach neuen Verbindungen – auch wenn gleichzeitig
+        // gleich viele alte wegfallen, muss die Grenze greifen
+        let mut m = Model::default();
+        for i in 0..MAX_IPS_PER_USER {
+            m.add(ev("/cn=x", &format!("45.1.0.{i}"), 100));
+        }
+        m.prune(100, 10_000);
+        assert_eq!(m.conns.len(), MAX_IPS_PER_USER);
+        m.prune(100, 10_000); // ohne Neues: nichts zu tun
+        for i in 0..MAX_IPS_PER_USER {
+            m.add(ev("/cn=x", &format!("45.2.0.{i}"), 20_000));
+        }
+        m.add(ev("/cn=x", "45.3.0.1", 20_000));
+        m.prune(20_000, 10_000); // alte fallen weg, neue sind eine zu viel
+        assert_eq!(m.conns.len(), MAX_IPS_PER_USER);
     }
 
     #[test]

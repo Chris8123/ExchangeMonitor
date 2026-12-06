@@ -146,6 +146,8 @@ struct Shared {
     no_header: usize,
     stats: tail::Stats,
     last_poll: i64,
+    /// wird bei jedem Einlesen erhöht – die Oberfläche rechnet ihre Liste nur dann neu
+    stand: u64,
     failures: Failures,
     alerts: Vec<Alert>,
     geo: Option<Arc<geo::Geo>>,
@@ -285,8 +287,31 @@ fn spalten_menu(ui: &mut egui::Ui, hidden: &mut [bool; HEADERS.len()]) -> bool {
 /// Spalten, die beim ersten Klick absteigend sortieren (neueste/größte zuerst).
 const DESC_FIRST: [usize; 3] = [6, 7, 11];
 
+/// Alles, wovon die Hauptliste abhängt – ändert sich nichts, wird sie nicht neu berechnet
+#[derive(PartialEq, Clone)]
+struct ListenSchluessel {
+    stand: u64,
+    /// aktiv/kürzlich hängt von der Uhr ab: spätestens alle 30 s neu einordnen
+    takt: i64,
+    verzeichnis: usize,
+    filter: String,
+    sort: (usize, bool),
+    typen: [bool; 4],
+    hide_system: bool,
+    show_old: bool,
+    aktiv_min: (u32, u32),
+}
+
+struct ListenCache {
+    schluessel: ListenSchluessel,
+    rows: Arc<Vec<Conn>>,
+    /// aktive Benutzer, Outlook, OWA, Handy, EWS
+    kacheln: (usize, usize, usize, usize, usize),
+}
+
 struct App {
     shared: Arc<Mutex<Shared>>,
+    liste: Option<ListenCache>,
     dirs: Vec<PathBuf>,
     active_min: u32,
     mobile_active_min: u32,
@@ -727,13 +752,15 @@ impl App {
                 }
                 let (mut events, mut fails, mut errors) = (Vec::new(), Vec::new(), Vec::new());
                 let mut smtp = Vec::new();
-                tailer.poll(&mut events, &mut fails, &mut smtp, &mut errors);
+                let mut mehr = tailer.poll(&mut events, &mut fails, &mut smtp, &mut errors);
                 let mut smtp_errors = Vec::new();
-                tracking.poll(&mut Vec::new(), &mut Vec::new(), &mut smtp, &mut smtp_errors);
+                mehr |= tracking.poll(&mut Vec::new(), &mut Vec::new(), &mut smtp, &mut smtp_errors);
                 {
                     // Bei einer "vergifteten" Sperre (Panic im GUI-Thread) einfach weiterarbeiten
                     let mut s = sh.lock().unwrap_or_else(|p| p.into_inner());
                     let n = now();
+                    let vorher = (s.model.conns.len(), s.failures.log.len(), s.smtp.senders.len());
+                    let neue_daten = !events.is_empty() || !fails.is_empty() || !smtp.is_empty();
                     // Pentest-Fix: Einträge mit Zeitstempel in der Zukunft (Uhrfehler oder
                     // manipulierte Logs) würden sonst dauerhaft als "aktiv" angezeigt.
                     for e in events.into_iter().filter(|e| e.ts <= n + MAX_CLOCK_SKEW_SECS) {
@@ -756,6 +783,10 @@ impl App {
                         s.model.fill_countries(&g);
                     }
                     let alerts = model::alerts(&s.model, &s.failures, n, s.geo.as_deref(), &s.allowed, &s.einst.schwellen, &s.einst.ausnahmen);
+                    // Liste in der Oberfläche nur neu berechnen, wenn sich wirklich etwas geändert hat
+                    if neue_daten || alerts != s.alerts || vorher != (s.model.conns.len(), s.failures.log.len(), s.smtp.senders.len()) {
+                        s.stand += 1;
+                    }
                     s.alerts = alerts;
                     s.errors = errors;
                     s.files = tailer.file_count();
@@ -764,11 +795,15 @@ impl App {
                     s.last_poll = n;
                 }
                 ctx.request_repaint();
-                std::thread::sleep(POLL_INTERVAL);
+                // Beim Start (oder nach großen Schüben) liegt noch mehr an: sofort weiterlesen
+                if !mehr {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
             }
         });
         App {
             shared,
+            liste: None,
             dirs,
             active_min: 5,
             mobile_active_min: 30,
@@ -1660,15 +1695,25 @@ impl App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         IST_DUNKEL.store(ui.ctx().theme() == egui::Theme::Dark, std::sync::atomic::Ordering::Relaxed);
-        // Relative Zeiten ("vor 12 s") jede Sekunde aktualisieren
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
         let now = now();
-        let (rows, errors, files, last_poll, stats, no_header, alerts, geo_status, kacheln, dir, dir_status) = {
+        let (neu, errors, files, last_poll, stats, no_header, alerts, geo_status, dir, dir_status) = {
             let s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let dir = s.directory.clone();
+            let schluessel = ListenSchluessel {
+                stand: s.stand,
+                takt: now / 30,
+                verzeichnis: dir.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize),
+                filter: self.filter.clone(),
+                sort: (self.sort_col, self.sort_desc),
+                typen: [self.show_outlook, self.show_owa, self.show_mobile, self.show_ews],
+                hide_system: self.hide_system,
+                show_old: self.show_old,
+                aktiv_min: (self.active_min, self.mobile_active_min),
+            };
+            let neu = self.liste.as_ref().is_none_or(|l| l.schluessel != schluessel);
             // Kachelzahlen unabhängig vom Typ-Filter und der Suche, damit man jederzeit wechseln kann
             let mut kacheln = (std::collections::HashSet::new(), 0usize, 0usize, 0usize, 0usize);
-            for c in s.model.conns.values().filter(|c| self.state(c, now) == State::Active && !(self.hide_system && is_system(c))) {
+            for c in s.model.conns.values().filter(|c| neu && self.state(c, now) == State::Active && !(self.hide_system && is_system(c))) {
                 kacheln.0.insert(c.user.to_lowercase());
                 match c.kind {
                     Kind::Outlook => kacheln.1 += 1,
@@ -1683,6 +1728,7 @@ impl App {
                 .model
                 .conns
                 .values()
+                .filter(|_| neu)
                 .filter(|c| match c.kind {
                     Kind::Outlook => self.show_outlook,
                     Kind::Owa => self.show_owa,
@@ -1694,11 +1740,19 @@ impl App {
                 .cloned()
                 .collect();
             let geo_status = (geo::status_kurz(s.geo.as_deref()), geo::status_line(s.geo.as_deref(), now));
-            (rows, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, kacheln, dir, s.dir_stand.text())
+            let kacheln = (kacheln.0.len(), kacheln.1, kacheln.2, kacheln.3, kacheln.4);
+            let neu = neu.then_some((schluessel, rows, kacheln));
+            (neu, s.errors.clone(), s.files, s.last_poll, s.stats, s.no_header, s.alerts.clone(), geo_status, dir, s.dir_stand.text())
         };
-        let rows = self.suchen_und_sortieren(rows, now, dir.as_deref());
+        // Suche und Sortierung nur, wenn sich Daten oder Ansicht geändert haben (sonst aus dem Zwischenspeicher)
+        if let Some((schluessel, rows, kacheln)) = neu {
+            let rows = Arc::new(self.suchen_und_sortieren(rows, now, dir.as_deref()));
+            self.liste = Some(ListenCache { schluessel, rows, kacheln });
+        }
+        let Some(liste) = &self.liste else { return };
+        let rows = liste.rows.clone();
         // Personen über alle Zugriffsarten (Kurzname) und Verbindungen je Typ
-        let (active_users, n_outlook, n_owa, n_mobile, n_ews) = kacheln;
+        let (active_users, n_outlook, n_owa, n_mobile, n_ews) = liste.kacheln;
 
         let flagged: std::collections::HashSet<&str> = alerts.iter().filter_map(|a| a.user.as_deref()).collect();
         let red = f().rot_text;
@@ -1897,7 +1951,7 @@ impl App {
                 let aktuell = [self.show_outlook, self.show_owa, self.show_mobile, self.show_ews];
                 let alle = aktuell.iter().all(|x| *x);
                 let mut neu = None;
-                if kachel(ui, w, active_users.len(), t("aktive Benutzer", "active users"), f().gruen, Some(false), t("Klicken: alle Typen anzeigen", "Click: show all types")) && !alle {
+                if kachel(ui, w, active_users, t("aktive Benutzer", "active users"), f().gruen, Some(false), t("Klicken: alle Typen anzeigen", "Click: show all types")) && !alle {
                     neu = Some([true; 4]);
                 }
                 for (i, (n, text)) in [
@@ -2501,6 +2555,9 @@ struct Runner {
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     raster: raster::Raster,
     next_repaint: Option<Instant>,
+    /// Fenster minimiert oder ganz verdeckt: Oberfläche läuft weiter (Hinweise, Taskleiste),
+    /// gezeichnet wird aber nicht
+    verdeckt: bool,
     error: Option<String>,
 }
 
@@ -2547,7 +2604,9 @@ impl Runner {
             }
         }
         let size = window.inner_size();
-        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+        if self.verdeckt {
+            // nichts zu sehen – Zeichnen sparen
+        } else if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
             if surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = surface.buffer_mut() {
@@ -2561,17 +2620,27 @@ impl Runner {
             self.raster.free_texture(id);
         }
         out.textures_delta.clear();
-        let delay = out
+        // Nächstes Bild nur, wenn egui eines braucht (Animation, Tooltip …); neue Daten wecken die
+        // Schleife über den Proxy (siehe main). Kein fester Sekundentakt mehr.
+        self.next_repaint = out
             .viewport_output
             .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .unwrap_or(Duration::from_secs(1))
-            .min(Duration::from_secs(1));
-        self.next_repaint = Some(Instant::now() + delay);
+            .and_then(|v| Instant::now().checked_add(v.repaint_delay));
+    }
+
+    fn neu_zeichnen_bis(&mut self, t: Instant) {
+        self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
     }
 }
 
-impl ApplicationHandler for Runner {
+impl ApplicationHandler<Duration> for Runner {
+    /// egui möchte (aus irgendeinem Thread) ein neues Bild in `delay`
+    fn user_event(&mut self, _el: &ActiveEventLoop, delay: Duration) {
+        if let Some(t) = Instant::now().checked_add(delay) {
+            self.neu_zeichnen_bis(t);
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none() {
             if let Err(e) = self.init(el) {
@@ -2586,6 +2655,12 @@ impl ApplicationHandler for Runner {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.paint(),
+            WindowEvent::Occluded(v) => {
+                self.verdeckt = v;
+                if !v {
+                    window.request_redraw();
+                }
+            }
             _ => {
                 let resp = state.on_window_event(window, &event);
                 if resp.repaint || matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
@@ -2605,7 +2680,8 @@ impl ApplicationHandler for Runner {
                 return;
             }
         }
-        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1)));
+        // schlafen, bis ein Ereignis oder neue Daten kommen
+        el.set_control_flow(ControlFlow::Wait);
     }
 }
 
@@ -2637,7 +2713,7 @@ fn main() {
         }
     };
 
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<Duration>::with_user_event().build() {
         Ok(el) => el,
         Err(e) => {
             fail(&tf!("Fenster konnte nicht erstellt werden:\n{e}", "Could not create the window:\n{e}"));
@@ -2655,6 +2731,11 @@ fn main() {
     };
     let tracking_dir = cli_tracking.or_else(|| einst.tracking_dir.clone()).unwrap_or_else(default_tracking_dir);
     let ctx = egui::Context::default();
+    // Neuzeichnen aus anderen Threads (neue Logdaten, AD, GeoIP) weckt die Ereignisschleife
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    ctx.set_request_repaint_callback(move |info| {
+        let _ = proxy.lock().unwrap_or_else(|p| p.into_inner()).send_event(info.delay);
+    });
     stil(&ctx);
     erscheinung_anwenden(&ctx, einst.erscheinung);
     let mut runner = Runner {
@@ -2665,6 +2746,7 @@ fn main() {
         surface: None,
         raster: raster::Raster::default(),
         next_repaint: None,
+        verdeckt: false,
         error: None,
     };
     let res = event_loop.run_app(&mut runner);

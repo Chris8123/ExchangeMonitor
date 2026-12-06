@@ -266,35 +266,62 @@ pub fn script_client(ua: &str) -> Option<&'static str> {
     .map(|(_, n)| *n)
 }
 
-pub fn split_csv(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_q = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if in_q && chars.peek() == Some(&'"') => {
-                chars.next();
-                cur.push('"');
-            }
-            '"' => in_q = !in_q,
-            ',' if !in_q => {
-                out.push(std::mem::take(&mut cur));
+pub fn split_csv(line: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let mut out = Vec::with_capacity(72);
+    let mut rest = line;
+    loop {
+        match rest.find([',', '"']) {
+            // schneller Weg (fast alle Felder): ohne Anführungszeichen -> Teilstück der Zeile, keine Kopie
+            Some(p) if rest.as_bytes()[p] == b',' => {
+                out.push(Cow::Borrowed(&rest[..p]));
+                rest = &rest[p + 1..];
                 if out.len() >= MAX_FIELDS {
                     return out;
                 }
             }
-            _ => cur.push(c),
+            None => {
+                out.push(Cow::Borrowed(rest));
+                return out;
+            }
+            // Feld mit Anführungszeichen: Zeichen für Zeichen wie bisher
+            Some(_) => {
+                let mut cur = String::new();
+                let mut in_q = false;
+                let mut weiter = None;
+                let mut chars = rest.char_indices().peekable();
+                while let Some((i, c)) = chars.next() {
+                    match c {
+                        '"' if in_q && chars.peek().is_some_and(|(_, n)| *n == '"') => {
+                            chars.next();
+                            cur.push('"');
+                        }
+                        '"' => in_q = !in_q,
+                        ',' if !in_q => {
+                            weiter = Some(i + 1);
+                            break;
+                        }
+                        _ => cur.push(c),
+                    }
+                }
+                out.push(Cow::Owned(cur));
+                match weiter {
+                    Some(i) if out.len() < MAX_FIELDS => rest = &rest[i..],
+                    _ => return out,
+                }
+            }
         }
     }
-    out.push(cur);
-    out
 }
 
 /// Entfernt Steuerzeichen sowie unsichtbare/richtungsändernde Unicode-Zeichen
 /// (Bidi-Overrides, Zero-Width), damit Logeinträge keine Anzeige fälschen können,
 /// und kürzt auf MAX_FIELD_CHARS.
 pub fn sanitize(s: &str) -> String {
+    // schneller Weg: nichts zu entfernen und kurz genug (der Normalfall)
+    if s.len() <= MAX_FIELD_CHARS && !s.chars().any(is_dangerous_char) {
+        return s.trim().to_string();
+    }
     s.chars()
         .filter(|&c| !is_dangerous_char(c))
         .take(MAX_FIELD_CHARS)
@@ -437,7 +464,7 @@ pub fn parse_record(cols: &Columns, line: &str) -> Option<Record> {
     if cols.event_id.is_some() {
         return parse_tracking(cols, &get);
     }
-    let query = cols.query.and_then(|i| f.get(i)).map(String::as_str).unwrap_or("");
+    let query = cols.query.and_then(|i| f.get(i)).map(|q| q.as_ref()).unwrap_or("");
     let protocol = get(cols.protocol);
     let kind = Kind::from_protocol(&protocol);
     let mut user = get(cols.user);
@@ -510,6 +537,53 @@ pub fn parse_record(cols: &Columns, line: &str) -> Option<Record> {
 
 #[cfg(test)]
 mod tests {
+    /// Bisherige Fassung als Referenz
+    fn split_csv_alt(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_q = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if in_q && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cur.push('"');
+                }
+                '"' => in_q = !in_q,
+                ',' if !in_q => {
+                    out.push(std::mem::take(&mut cur));
+                    if out.len() >= MAX_FIELDS {
+                        return out;
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+        out
+    }
+
+    #[test]
+    fn split_csv_wie_bisher() {
+        let teile = ["", "a", "abc", "\"", "\"\"", ",", "\"x,y\"", "ü", "\u{202E}", " ", "\"\"\"q\"\""];
+        let mut z = 99u32;
+        for _ in 0..20_000 {
+            let mut l = String::new();
+            for _ in 0..(z % 9) {
+                z ^= z << 13;
+                z ^= z >> 17;
+                z ^= z << 5;
+                l.push_str(teile[(z % teile.len() as u32) as usize]);
+            }
+            let neu: Vec<String> = super::split_csv(&l).into_iter().map(|c| c.into_owned()).collect();
+            assert_eq!(neu, split_csv_alt(&l), "{l:?}");
+        }
+        let lang = ",".repeat(500);
+        assert_eq!(super::split_csv(&lang).len(), split_csv_alt(&lang).len());
+        let lang = "\"a\",".repeat(500);
+        assert_eq!(super::split_csv(&lang).len(), split_csv_alt(&lang).len());
+    }
+
     use super::*;
 
     const HDR: &str = "#Fields: date-time,session-id,seq-number,client-name,organization-info,client-software,client-software-version,client-mode,client-ip,client-connection-info,server-ip,protocol,application-id,request-ids,session-cookie,operation,rpc-status,processing-time,operation-specific,failures,authentication-type,resource-throttling,activity-context-data";
